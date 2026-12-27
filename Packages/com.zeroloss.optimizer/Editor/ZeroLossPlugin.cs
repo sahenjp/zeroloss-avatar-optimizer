@@ -510,6 +510,19 @@ namespace ZeroLoss.Editor
                     rigidMesh.boneWeights = null;
                     rigidMesh.bindposes = null;
                     rigidMesh.RecalculateBounds();
+                    // Preserve custom expanded bounds (e.g. vertex displacement shaders) by encapsulating original SMR bounds.
+                    Transform boundsSpace = smr.rootBone != null ? smr.rootBone : smr.transform;
+                    Bounds expanded = rigidMesh.bounds;
+                    Vector3 bc = smr.localBounds.center;
+                    Vector3 be = smr.localBounds.extents;
+                    for (int sx = -1; sx <= 1; sx += 2)
+                        for (int sy = -1; sy <= 1; sy += 2)
+                            for (int sz = -1; sz <= 1; sz += 2)
+                            {
+                                Vector3 worldCorner = boundsSpace.TransformPoint(bc + new Vector3(sx * be.x, sy * be.y, sz * be.z));
+                                expanded.Encapsulate(targetBone.InverseTransformPoint(worldCorner));
+                            }
+                    rigidMesh.bounds = expanded;
 
                     string hostName = GameObjectUtility.GetUniqueNameForSibling(targetBone, smr.name + "_Rigid");
                     var host = new GameObject(hostName);
@@ -1238,35 +1251,51 @@ namespace ZeroLoss.Editor
             var seenControllers = new HashSet<RuntimeAnimatorController>();
             var seenClips = new HashSet<AnimationClip>();
 
+            void ProcessClip(AnimationClip clip)
+            {
+                // Never mutate original project .anim assets on disk.
+                if (clip == null || AssetDatabase.Contains(clip) || !seenClips.Add(clip)) return;
+                foreach (var binding in AnimationUtility.GetCurveBindings(clip))
+                {
+                    var curve = AnimationUtility.GetEditorCurve(clip, binding);
+                    if (curve == null || curve.length <= 2) continue;
+
+                    var keys = curve.keys;
+                    float firstVal = keys[0].value;
+                    bool allConstant = keys[0].outTangent == 0f;
+                    for (int i = 1; i < keys.Length && allConstant; i++)
+                    {
+                        bool outFlat = (i == keys.Length - 1) || keys[i].outTangent == 0f;
+                        if (keys[i].value != firstVal || keys[i].inTangent != 0f || !outFlat)
+                            allConstant = false;
+                    }
+                    if (!allConstant) continue;
+
+                    var collapsed = new AnimationCurve(
+                        new Keyframe(keys[0].time, firstVal, 0f, 0f),
+                        new Keyframe(keys[keys.Length - 1].time, firstVal, 0f, 0f)
+                    );
+                    AnimationUtility.SetEditorCurve(clip, binding, collapsed);
+                }
+            }
+
             void ProcessController(RuntimeAnimatorController rac)
             {
                 if (rac == null || !seenControllers.Add(rac)) return;
-                foreach (var clip in rac.animationClips)
+                if (rac is AnimatorOverrideController aoc)
                 {
-                    // Never mutate original project .anim assets on disk.
-                    if (clip == null || AssetDatabase.Contains(clip) || !seenClips.Add(clip)) continue;
-                    foreach (var binding in AnimationUtility.GetCurveBindings(clip))
+                    var overrides = new List<KeyValuePair<AnimationClip, AnimationClip>>();
+                    aoc.GetOverrides(overrides);
+                    foreach (var kv in overrides)
                     {
-                        var curve = AnimationUtility.GetEditorCurve(clip, binding);
-                        if (curve == null || curve.length <= 2) continue;
-
-                        var keys = curve.keys;
-                        float firstVal = keys[0].value;
-                        bool allConstant = keys[0].outTangent == 0f;
-                        for (int i = 1; i < keys.Length && allConstant; i++)
-                        {
-                            if (keys[i].value != firstVal || keys[i].inTangent != 0f || keys[i].outTangent != 0f)
-                                allConstant = false;
-                        }
-                        if (!allConstant) continue;
-
-                        var collapsed = new AnimationCurve(
-                            new Keyframe(keys[0].time, firstVal, 0f, 0f),
-                            new Keyframe(keys[keys.Length - 1].time, firstVal, 0f, 0f)
-                        );
-                        AnimationUtility.SetEditorCurve(clip, binding, collapsed);
+                        ProcessClip(kv.Key);
+                        ProcessClip(kv.Value);
                     }
+                    ProcessController(aoc.runtimeAnimatorController);
+                    return;
                 }
+                foreach (var clip in rac.animationClips)
+                    ProcessClip(clip);
             }
 
             var desc = root.GetComponent<VRCAvatarDescriptor>();

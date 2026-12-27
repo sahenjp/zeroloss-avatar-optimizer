@@ -76,17 +76,15 @@ fn fnv1a_hash(data: &[u8]) -> u64 {
 
 /// Extract a dihedral-transformed RGBA8 patch from an image buffer (row 0 = top).
 /// Applies horizontal flip first (if `flip_x`), then rotates 90 deg CCW `rot_k` times.
-/// Caller must validate `x0 + pw <= img_w` and `y0 + ph <= img_h`.
+/// Caller must validate `rect.x0 + rect.w <= img_w` and `rect.y0 + rect.h <= img_h`.
 fn extract_transformed_patch(
     img: &[u8],
     img_w: usize,
-    x0: usize,
-    y0: usize,
-    pw: usize,
-    ph: usize,
+    rect: ZlIslandRect,
     rot_k: u8,
     flip_x: bool,
 ) -> (usize, usize, Vec<u8>) {
+    let (x0, y0, pw, ph) = (rect.x0 as usize, rect.y0 as usize, rect.w as usize, rect.h as usize);
     let (out_w, out_h) = if rot_k % 2 == 1 { (ph, pw) } else { (pw, ph) };
     let mut out = vec![0u8; out_w * out_h * 4];
 
@@ -149,9 +147,11 @@ fn align_up(v: u32, align: u32) -> Option<u32> {
     v.checked_add(align - 1).map(|x| (x / align) * align)
 }
 
+type PackLayout = (u32, u32, Vec<(u32, u32)>);
+
 /// Shelf packer that requires `pad` only *between* islands (never at the trailing canvas edge),
 /// preventing 1024x1024 islands from bloating into 2048x2048.
-fn shelf_pack_aligned(rects: &[(u32, u32)], align: u32, pad: u32) -> Option<(u32, u32, Vec<(u32, u32)>)> {
+fn shelf_pack_aligned(rects: &[(u32, u32)], align: u32, pad: u32) -> Option<PackLayout> {
     if rects.is_empty() {
         return None;
     }
@@ -278,17 +278,8 @@ pub unsafe extern "C" fn zl_dedup_and_pack_uv_islands(
         let mut raw_map: Vec<(usize, u8, bool)> = Vec::with_capacity(islands.len());
         let mut deduped = 0u32;
 
-        for isl in islands {
-            let (id_w, id_h, id_patch) = extract_transformed_patch(
-                img,
-                img_w as usize,
-                isl.x0 as usize,
-                isl.y0 as usize,
-                isl.w as usize,
-                isl.h as usize,
-                0,
-                false,
-            );
+        for &isl in islands {
+            let (id_w, id_h, id_patch) = extract_transformed_patch(img, img_w as usize, isl, 0, false);
             let id_hash = fnv1a_hash(&id_patch);
             let mut matched: Option<(usize, u8, bool)> = None;
 
@@ -319,16 +310,7 @@ pub unsafe extern "C" fn zl_dedup_and_pack_uv_islands(
                         if !canonicals.iter().any(|c| c.w as usize == tw && c.h as usize == th) {
                             continue;
                         }
-                        let (_, _, patch) = extract_transformed_patch(
-                            img,
-                            img_w as usize,
-                            isl.x0 as usize,
-                            isl.y0 as usize,
-                            isl.w as usize,
-                            isl.h as usize,
-                            rot_k,
-                            flip_x,
-                        );
+                        let (_, _, patch) = extract_transformed_patch(img, img_w as usize, isl, rot_k, flip_x);
                         let h = fnv1a_hash(&patch);
                         for (ci, can) in canonicals.iter().enumerate() {
                             if can.w as usize == tw
@@ -433,25 +415,26 @@ pub unsafe extern "C" fn zl_classify_sparse_blendshapes(
         let eps_sq = (eps as f64) * (eps as f64);
         for k in 0..k_cnt {
             let base = k * v_cnt * 3;
-            for v in 0..v_cnt {
-                if mask[v] != 0 {
+            for (v, slot) in mask.iter_mut().enumerate().take(v_cnt) {
+                if *slot != 0 {
                     continue;
                 }
                 let idx = base + v * 3;
                 let dx = dpos[idx] as f64;
                 let dy = dpos[idx + 1] as f64;
                 let dz = dpos[idx + 2] as f64;
-                // Inverted comparison ensures NaN is conservatively kept as dynamic (1).
-                if !(dx * dx + dy * dy + dz * dz <= eps_sq) {
-                    mask[v] = 1;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2.is_nan() || d2 > eps_sq {
+                    *slot = 1;
                     continue;
                 }
                 if let Some(nrm) = dnrm {
                     let nx = nrm[idx] as f64;
                     let ny = nrm[idx + 1] as f64;
                     let nz = nrm[idx + 2] as f64;
-                    if !(nx * nx + ny * ny + nz * nz <= eps_sq) {
-                        mask[v] = 1;
+                    let n2 = nx * nx + ny * ny + nz * nz;
+                    if n2.is_nan() || n2 > eps_sq {
+                        *slot = 1;
                     }
                 }
             }
@@ -519,8 +502,7 @@ pub unsafe extern "C" fn zl_prune_unreachable_colliders(
             }
             let clamped = reach.max(0.0);
             let d2 = dx * dx + dy * dy + dz * dz;
-            // Inverted comparison ensures NaN coordinates are conservatively kept (1).
-            out[i] = u8::from(!(d2 > clamped * clamped));
+            out[i] = u8::from(d2.is_nan() || d2 <= clamped * clamped);
         }
         0
     }))
@@ -661,10 +643,11 @@ mod tests {
                 img[idx..idx + 4].copy_from_slice(&[(x * 40 + 10) as u8, (y * 70 + 20) as u8, (x + y * 5) as u8, 255]);
             }
         }
+        let rect = ZlIslandRect { x0: 3, y0: 2, w: 5, h: 3 };
         let mut seen = Vec::new();
         for flip_x in [false, true] {
             for rot_k in 0..4u8 {
-                let (tw, th, patch) = extract_transformed_patch(&img, w, 3, 2, 5, 3, rot_k, flip_x);
+                let (tw, th, patch) = extract_transformed_patch(&img, w, rect, rot_k, flip_x);
                 assert_eq!((tw, th), if rot_k % 2 == 1 { (3, 5) } else { (5, 3) });
                 assert!(!seen.contains(&patch), "duplicate dihedral transform for flip_x={flip_x}, rot_k={rot_k}");
                 seen.push(patch);
