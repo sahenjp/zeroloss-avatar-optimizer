@@ -8,7 +8,7 @@ Non-destructive [NDMF](https://github.com/bdunderscore/ndmf) avatar optimizer fo
 
 - **1-Click Setup**: Select an avatar in the Unity Hierarchy and run `Tools > ZeroLoss > 選択中のアバターを1クリック軽量化` (or right-click `GameObject > ZeroLoss > このアバターを1クリック軽量化`). Full `Ctrl+Z` undo support.
 - **Read-Only Preview**: Inspect candidate optimizations in the Inspector without modifying the scene or assets.
-- **Unused / Disabled Material Texture Stripping**: Clears textures stuck in disabled shader features (e.g. `_UseOutline = 0`, `_UseMain2ndTex = 0`, Unity Standard disabled keywords) and stale serialized shader properties when never animated by any clip.
+- **Unused / Disabled Material Texture Stripping**: Clears textures stuck in disabled shader features (e.g. `_UseOutline = 0`, `_UseMain2ndTex = 0`, Unity Standard disabled keywords), hidden URP/HDRP compatibility slots (`_BaseMap` / `_BaseColorMap` on Built-in RP lilToon materials), and stale serialized shader properties when never animated by any clip.
 - **Zero-UV-Change Texture VRAM Optimization**: Collapses 100% single-color `Default` textures (`>4x4`) to `4x4` with identical RGBA values and deduplicates 100% byte-identical `Texture2D` instances sharing identical sampler/sRGB/format settings across materials (AVX2 SIMD accelerated; skips HDR, Normal Maps, and material-swap animated renderers).
 - **1:1 Texel UV Region Cropping**: Crops exclusively-owned non-tiled textures to their used UV bounding box at 1:1 texel density when verified to reduce runtime VRAM.
 - **Unused Bone Array Compaction**: Compacts unused bones and bindposes on `SkinnedMeshRenderer` components without changing mesh count or VRChat Performance Rank.

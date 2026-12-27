@@ -1858,6 +1858,15 @@ namespace ZeroLoss.Editor
         private static bool IsDisabledFeatureTexProp(Material mat, string propName, HashSet<string> animatedMatProps)
         {
             if (animatedMatProps.Contains(propName)) return false;
+            // lilToon declares [HideInInspector] _BaseMap / _BaseColorMap solely for URP/HDRP
+            // material-conversion compatibility; Built-in RP (VRChat) lilToon HLSL never samples them.
+            // Clearing stale textures left behind after texture swaps saves tens of MB of VRAM with 0.0 diff.
+            if ((propName == "_BaseMap" || propName == "_BaseColorMap")
+                && mat.HasProperty("_lilToonVersion")
+                && mat.HasProperty("_MainTex"))
+            {
+                return true;
+            }
             // Safety: shaders with "Outline" in their name render outlines unconditionally even if _UseOutline is 0.
             if (propName.StartsWith("_Outline") && mat.shader != null
                 && mat.shader.name.IndexOf("Outline", StringComparison.OrdinalIgnoreCase) >= 0)
