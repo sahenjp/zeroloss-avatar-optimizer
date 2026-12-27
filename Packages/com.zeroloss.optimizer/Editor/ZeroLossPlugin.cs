@@ -27,6 +27,7 @@ namespace ZeroLoss.Editor
         public int unusedMaterialTexSlots;
         public int uniformTextureCandidates;
         public int duplicateTextureCandidates;
+        public int duplicateMaterialCandidates;
         public int uvCropTextureCandidates;
         public int deadConstraintCandidates;
         public bool usingRustNative;
@@ -86,6 +87,7 @@ namespace ZeroLoss.Editor
                         {
                             SafeRun("OptimizeTexturesLossless", () => OptimizeTexturesLossless(ctx.AvatarRootObject, matSwapAnimatedPaths));
                             SafeRun("CompressUncompressedTextures", () => CompressUncompressedTextures(ctx.AvatarRootObject, matSwapAnimatedPaths));
+                            SafeRun("DeduplicateIdenticalMaterials", () => DeduplicateIdenticalMaterials(ctx.AvatarRootObject, visMatAnimatedPaths));
                         }
 
                         if (doCrop)
@@ -307,10 +309,147 @@ namespace ZeroLoss.Editor
 
             var matSwapAnim = CollectMaterialSwapAnimatedPaths(root);
             CountTextureCandidatesReadOnly(root, matSwapAnim, out stats.uniformTextureCandidates, out stats.duplicateTextureCandidates);
+            stats.duplicateMaterialCandidates = CountDuplicateMaterialsReadOnly(root, visAnim);
             var animMatProps = CollectAnimatedMaterialProperties(root);
             stats.unusedMaterialTexSlots = CountUnusedMaterialTexSlotsReadOnly(root, matSwapAnim, animMatProps);
             stats.deadConstraintCandidates = CountDeadConstraintsReadOnly(root, allAnim);
             return stats;
+        }
+
+        private static string ComputeMaterialSignature(Material mat)
+        {
+            if (mat == null || mat.shader == null) return null;
+            var sb = new System.Text.StringBuilder(256);
+            sb.Append(mat.shader.GetInstanceID()).Append('|')
+              .Append(mat.renderQueue).Append('|')
+              .Append(mat.enableInstancing ? '1' : '0')
+              .Append(mat.doubleSidedGI ? '1' : '0').Append('|')
+              .Append((int)mat.globalIlluminationFlags).Append('|');
+
+            var kw = mat.shaderKeywords;
+            if (kw != null && kw.Length > 0)
+            {
+                var sorted = (string[])kw.Clone();
+                Array.Sort(sorted, StringComparer.Ordinal);
+                for (int i = 0; i < sorted.Length; i++) sb.Append(sorted[i]).Append(',');
+            }
+            sb.Append('|');
+
+            int propCount = ShaderUtil.GetPropertyCount(mat.shader);
+            for (int i = 0; i < propCount; i++)
+            {
+                string name = ShaderUtil.GetPropertyName(mat.shader, i);
+                var type = ShaderUtil.GetPropertyType(mat.shader, i);
+                sb.Append(name).Append('=');
+                switch (type)
+                {
+                    case ShaderUtil.ShaderPropertyType.Color:
+                        var c = mat.GetColor(name);
+                        sb.Append(BitConverter.SingleToInt32Bits(c.r)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(c.g)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(c.b)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(c.a));
+                        break;
+                    case ShaderUtil.ShaderPropertyType.Vector:
+                        var v = mat.GetVector(name);
+                        sb.Append(BitConverter.SingleToInt32Bits(v.x)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(v.y)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(v.z)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(v.w));
+                        break;
+                    case ShaderUtil.ShaderPropertyType.Float:
+                    case ShaderUtil.ShaderPropertyType.Range:
+                        sb.Append(BitConverter.SingleToInt32Bits(mat.GetFloat(name)));
+                        break;
+                    case ShaderUtil.ShaderPropertyType.Int:
+                        sb.Append(mat.GetInteger(name));
+                        break;
+                    case ShaderUtil.ShaderPropertyType.TexEnv:
+                        var tex = mat.GetTexture(name);
+                        var st = mat.GetTextureScale(name);
+                        var of = mat.GetTextureOffset(name);
+                        sb.Append(tex != null ? tex.GetInstanceID() : 0).Append(':')
+                          .Append(BitConverter.SingleToInt32Bits(st.x)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(st.y)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(of.x)).Append(',')
+                          .Append(BitConverter.SingleToInt32Bits(of.y));
+                        break;
+                }
+                sb.Append(';');
+            }
+            return sb.ToString();
+        }
+
+        private static int CountDuplicateMaterialsReadOnly(GameObject root, HashSet<string> visMatAnimatedPaths)
+        {
+            var seenMats = new HashSet<Material>();
+            var sigs = new HashSet<string>();
+            int dups = 0;
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
+                if (IsPathOrHierarchyAnimated(relPath, visMatAnimatedPaths)) continue;
+                var mats = r.sharedMaterials;
+                if (mats == null) continue;
+                foreach (var mat in mats)
+                {
+                    if (mat == null || !seenMats.Add(mat)) continue;
+                    string sig = ComputeMaterialSignature(mat);
+                    if (sig != null && !sigs.Add(sig)) dups++;
+                }
+            }
+            return dups;
+        }
+
+        /// <summary>
+        /// Deduplicate distinct Material instances whose shader, renderQueue, keywords, flags,
+        /// and every single shader property (bit-exact IEEE-754) + texture bindings are 100% identical.
+        /// Skips material-animated renderers. Reduces SetPass calls and unlocks more adjacent submesh merges.
+        /// </summary>
+        internal static void DeduplicateIdenticalMaterials(GameObject root, HashSet<string> visMatAnimatedPaths)
+        {
+            var sigToCanonical = new Dictionary<string, Material>();
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                try
+                {
+                    if (r == null) continue;
+                    string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
+                    if (IsPathOrHierarchyAnimated(relPath, visMatAnimatedPaths)) continue;
+                    var mats = r.sharedMaterials;
+                    if (mats == null || mats.Length == 0) continue;
+
+                    bool changed = false;
+                    var newMats = (Material[])mats.Clone();
+                    for (int i = 0; i < mats.Length; i++)
+                    {
+                        var mat = mats[i];
+                        if (mat == null || mat.shader == null) continue;
+                        string sig = ComputeMaterialSignature(mat);
+                        if (sig == null) continue;
+
+                        if (sigToCanonical.TryGetValue(sig, out var canonical))
+                        {
+                            if (canonical != mat)
+                            {
+                                newMats[i] = canonical;
+                                changed = true;
+                            }
+                        }
+                        else
+                        {
+                            sigToCanonical[sig] = mat;
+                        }
+                    }
+                    if (changed)
+                        r.sharedMaterials = newMats;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[ZeroLoss] Skipping material deduplication on '{r?.name}': {ex.Message}");
+                }
+            }
         }
 
         private static bool IsHdrTextureFormat(TextureFormat fmt)

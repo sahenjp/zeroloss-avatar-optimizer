@@ -10,16 +10,21 @@ namespace ZeroLoss
     /// </summary>
     [DisallowMultipleComponent]
     [AddComponentMenu("ZeroLoss/ZeroLoss Avatar Optimizer")]
-    public sealed class ZeroLossOptimizer : MonoBehaviour, IEditorOnly
+    public sealed class ZeroLossOptimizer : MonoBehaviour, IEditorOnly, ISerializationCallbackReceiver
     {
+        private const int CurrentSchemaVersion = 1;
+
+        [SerializeField, HideInInspector]
+        private int schemaVersion = CurrentSchemaVersion;
+
         [Header("Texture VRAM (Strictly Lossless)")]
-        [Tooltip("Clear textures stuck in disabled shader features (e.g. _UseOutline=0) or stale shader properties not animated by any clip.")]
+        [Tooltip("Clear textures stuck in disabled shader features (e.g. _UseOutline=0, _BaseMap) or stale shader properties not animated by any clip.")]
         public bool stripUnusedMaterialTextures = true;
 
-        [Tooltip("Deduplicate byte-identical textures across materials and collapse solid single-color textures to 4x4 (0.0 visual diff, zero UV changes).")]
+        [Tooltip("Deduplicate byte-identical textures across materials, collapse solid single-color textures to 4x4, and compress forgotten uncompressed textures.")]
         public bool optimizeTexturesLossless = true;
 
-        [Tooltip("Crop exclusively-used non-tiled textures to their used UV bounding box at 1:1 texel density (0.0 close-up visual diff).")]
+        [Tooltip("Crop unused UV regions at 1:1 texel density (0.0 close-up visual diff, exact inverse ST for tiled detail maps).")]
         public bool cropUnusedTextureUvRegions = true;
 
         [Header("Mesh, Bones & Memory (Zero Trade-Off)")]
@@ -47,5 +52,27 @@ namespace ZeroLoss
 
         [Tooltip("Collapse redundant flat constant-value keyframes in NDMF-cloned AnimationClips.")]
         public bool optimizeConstantAnimationCurves = true;
+
+        public void OnBeforeSerialize()
+        {
+            if (schemaVersion < CurrentSchemaVersion)
+                schemaVersion = CurrentSchemaVersion;
+        }
+
+        public void OnAfterDeserialize()
+        {
+            // When upgrading an existing component serialized by an older version, Unity initializes
+            // newly added bool fields to false. Migrate them to their safe default (true) once.
+            if (schemaVersion < 1)
+            {
+                stripUnusedMaterialTextures = true;
+                optimizeTexturesLossless = true;
+                cropUnusedTextureUvRegions = true;
+                compactUnusedBones = true;
+                releaseCpuReadWriteCopies = true;
+                pruneDeadConstraints = true;
+                schemaVersion = 1;
+            }
+        }
     }
 }
