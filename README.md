@@ -8,11 +8,15 @@ Non-destructive [NDMF](https://github.com/bdunderscore/ndmf) avatar optimizer fo
 
 - **1-Click Setup**: Select an avatar in the Unity Hierarchy and run `Tools > ZeroLoss > 選択中のアバターを1クリック軽量化` (or right-click `GameObject > ZeroLoss > このアバターを1クリック軽量化`). Full `Ctrl+Z` undo support.
 - **Read-Only Preview**: Inspect candidate optimizations in the Inspector without modifying the scene or assets.
-- **Zero-UV-Change Texture VRAM Optimization**: Collapses 100% single-color `Default` textures (`>4x4`) to `4x4` with identical RGBA values and deduplicates 100% byte-identical `Texture2D` instances sharing identical sampler/sRGB/format settings across materials (AVX2 SIMD accelerated; skips HDR, Normal Maps, and material-animated renderers; never touches UVs or disk assets).
+- **Unused / Disabled Material Texture Stripping**: Clears textures stuck in disabled shader features (e.g. `_UseOutline = 0`, `_UseMain2ndTex = 0`, Unity Standard disabled keywords) and stale serialized shader properties when never animated by any clip.
+- **Zero-UV-Change Texture VRAM Optimization**: Collapses 100% single-color `Default` textures (`>4x4`) to `4x4` with identical RGBA values and deduplicates 100% byte-identical `Texture2D` instances sharing identical sampler/sRGB/format settings across materials (AVX2 SIMD accelerated; skips HDR, Normal Maps, and material-swap animated renderers).
+- **1:1 Texel UV Region Cropping**: Crops exclusively-owned non-tiled textures to their used UV bounding box at 1:1 texel density when verified to reduce runtime VRAM.
+- **Unused Bone Array Compaction**: Compacts unused bones and bindposes on `SkinnedMeshRenderer` components without changing mesh count or VRChat Performance Rank.
 - **Rigid SkinnedMesh Conversion**: Converts single-bone opaque `SkinnedMeshRenderer` accessories to `MeshRenderer` when safe (unit scale, active bone inside avatar, outside PhysBone chains, no animator/component references).
-- **Sparse BlendShape Splitting & Bone Compaction**: Separates static vertices out of BlendShape meshes and compacts per-SMR bone/bindpose arrays, while preserving `Float2` UVs, `localBounds`, initial BlendShape weights, and VRChat Performance Rank thresholds.
+- **Sparse BlendShape Splitting**: Separates static vertices out of BlendShape meshes while preserving `Float2` UVs, `localBounds`, initial BlendShape weights, and VRChat Performance Rank thresholds.
 - **GPU Mesh Optimization**: Removes duplicate-vertex triangles, merges adjacent identical opaque submeshes (`renderQueue < 2500`), reorders opaque triangle caches, and tightens `SkinQuality.Auto` to `Bone1` / `Bone2` where exact.
-- **Conservative PhysBone Collider Pruning**: Prunes static sphere colliders only when both PhysBone root and collider share a rigid ancestor with no intervening Humanoid joints, PhysBones, constraints, or animations.
+- **CPU Read/Write Copy Release**: Calls `Mesh.UploadMeshData(true)` and releases CPU-side readable copies on build-cloned assets not needed by `Cloth`, `ParticleSystem.Shape`, or `MeshCollider`.
+- **Conservative PhysBone & Dead Constraint Pruning**: Prunes static sphere colliders only when both PhysBone root and collider share a rigid ancestor with no intervening Humanoid joints, PhysBones, constraints, or animations, and removes disabled/zero-weight unanimated `VRCConstraint` components.
 - **Constant Animation Curve Collapse**: Collapses redundant flat constant keyframes in NDMF-cloned clips without touching original `.anim` assets.
 - **Ecosystem Compatibility**: Runs after Modular Avatar, VRCFury, TexTransTool, and Avatar Optimizer (AAO). Automatically skips `Cloth`, transparent meshes, animated paths, and externally referenced `SkinnedMeshRenderer` components.
 

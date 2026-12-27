@@ -74,11 +74,12 @@ namespace ZeroLoss.Editor
                 EditorGUILayout.HelpBox(
                     $"【事前チェック結果（シーン・アセット未変更）】\n" +
                     $"・計算エンジン: {backend}\n" +
+                    $"・OFF機能/幽霊テクスチャスロット解除対象: {s.unusedMaterialTexSlots} 箇所\n" +
                     $"・単色テクスチャ4x4極小化対象: {s.uniformTextureCandidates} 枚 / 完全一致重複テクスチャ統合: {s.duplicateTextureCandidates} 枚\n" +
-                    $"・剛体メッシュ軽量化対象: {s.rigidMeshCandidates} 個（スキニング計算を省略）\n" +
-                    $"・SkinQuality軽量化対象: {s.skinQualityTightenCandidates} 個（4ボーン→1〜2ボーン化）\n" +
+                    $"・未使用ボーン配列圧縮対象: {s.boneCompactCandidates} メッシュ（計 {s.savedBoneMatrices} 本の余剰ボーン行列を削減）\n" +
+                    $"・剛体メッシュ軽量化対象: {s.rigidMeshCandidates} 個 / SkinQuality軽量化対象: {s.skinQualityTightenCandidates} 個\n" +
                     $"・BlendShape分離対象: {s.blendShapeSplitCandidates} 個（静的 {s.staticVertsOutOfBlendShapes:N0} 頂点 / ランク非悪化時のみ実行）\n" +
-                    $"・隣接不透明マテリアル統合: {s.mergeableAdjacentSubmeshes} 箇所 / 重複頂点三角形除去: {s.duplicateVertexTriangles} 個",
+                    $"・隣接不透明マテリアル統合: {s.mergeableAdjacentSubmeshes} 箇所 / 重複頂点三角形除去: {s.duplicateVertexTriangles} 個 / 死んだConstraint: {s.deadConstraintCandidates} 個",
                     MessageType.None);
             }
             EditorGUILayout.EndVertical();
