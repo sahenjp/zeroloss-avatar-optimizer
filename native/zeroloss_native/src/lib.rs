@@ -700,6 +700,320 @@ pub unsafe extern "C" fn zl_find_non_border_bbox_rgba8(
     .unwrap_or(-3)
 }
 
+type Pixel = [u8; 4];
+
+#[inline]
+fn is_single_channel_r_scalar(p: &[Pixel]) -> bool {
+    p.iter().all(|&[r, g, b, a]| r == g && r == b && a == 255)
+}
+
+/// Check if every RGBA8 pixel is pure opaque grayscale (`r == g && r == b && a == 255`).
+/// Returns: 1 = pure single-channel R (with opaque alpha), 0 = color or non-opaque alpha or error.
+#[no_mangle]
+pub unsafe extern "C" fn zl_check_single_channel_r_rgba8(
+    rgba_ptr: *const u8,
+    pixel_count: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let n = pixel_count as usize;
+        if rgba_ptr.is_null() || n == 0 || !fits_slice::<Pixel>(n) {
+            return 0;
+        }
+        let pixels = slice::from_raw_parts(rgba_ptr, n * 4).as_chunks::<4>().0;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime above.
+            return i32::from(texture_simd::is_single_channel_r_avx2(pixels));
+        }
+        i32::from(is_single_channel_r_scalar(pixels))
+    }))
+    .unwrap_or(0)
+}
+
+#[inline]
+fn check_half_res_pixel(
+    src: Pixel,
+    row: &[Pixel],
+    adj: &[Pixel],
+    x: usize,
+    limit: u16,
+    wrap_u_repeat: bool,
+) -> bool {
+    let i = x / 2;
+    let j = if x & 1 == 0 {
+        if i == 0 {
+            if wrap_u_repeat { row.len() - 1 } else { 0 }
+        } else {
+            i - 1
+        }
+    } else if i + 1 >= row.len() {
+        if wrap_u_repeat { 0 } else { row.len() - 1 }
+    } else {
+        i + 1
+    };
+
+    (0..4).all(|c| {
+        let v = 9 * u16::from(row[i][c])
+            + 3 * u16::from(row[j][c])
+            + 3 * u16::from(adj[i][c])
+            + u16::from(adj[j][c]);
+        v.abs_diff(16 * u16::from(src[c])) <= limit
+    })
+}
+
+/// Verify whether a 2x box-downsampled half-resolution texture reconstructs every original
+/// RGBA8 texel under exact GPU bilinear filtering within `<= max_err` (u8, all 4 channels).
+/// Supports both Clamp (`wrap_*_repeat == 0`) and Repeat (`wrap_*_repeat != 0`) addressing.
+/// Writes `width * height` bytes (`(width/2) * (height/2) * 4`) into `out_half_rgba_ptr` ONLY on accept (return 1).
+/// Returns: 1 = lossless within `max_err`, 0 = rejected or invalid.
+#[no_mangle]
+pub unsafe extern "C" fn zl_check_lossless_half_res_rgba8(
+    rgba_ptr: *const u8,
+    width: u32,
+    height: u32,
+    max_err: u8,
+    wrap_u_repeat: u8,
+    wrap_v_repeat: u8,
+    out_half_rgba_ptr: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (w, h) = (width as usize, height as usize);
+        let Some(n) = w.checked_mul(h) else {
+            return 0;
+        };
+        if rgba_ptr.is_null()
+            || out_half_rgba_ptr.is_null()
+            || w < 2
+            || h < 2
+            || (w | h) & 1 != 0
+            || !fits_slice::<Pixel>(n)
+        {
+            return 0;
+        }
+
+        let src = slice::from_raw_parts(rgba_ptr, n * 4).as_chunks::<4>().0;
+        let mut half = Vec::<Pixel>::new();
+        if half.try_reserve_exact(n / 4).is_err() {
+            return 0;
+        }
+
+        for rows in src.chunks_exact(w * 2) {
+            let (top, bottom) = rows.split_at(w);
+            for (a, b) in top
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(bottom.as_chunks::<2>().0)
+            {
+                half.push(std::array::from_fn(|c| {
+                    ((u16::from(a[0][c])
+                        + u16::from(a[1][c])
+                        + u16::from(b[0][c])
+                        + u16::from(b[1][c])
+                        + 2)
+                        >> 2) as u8
+                }));
+            }
+        }
+
+        let stride = w / 2;
+        let half_h = h / 2;
+        let at = |i: usize| &half[i * stride..(i + 1) * stride];
+        let limit = 16 * u16::from(max_err);
+        let wu = wrap_u_repeat != 0;
+        let wv = wrap_v_repeat != 0;
+
+        for (y, line) in src.chunks_exact(w).enumerate() {
+            let i = y / 2;
+            let j = if y & 1 == 0 {
+                if i == 0 {
+                    if wv { half_h - 1 } else { 0 }
+                } else {
+                    i - 1
+                }
+            } else if i + 1 >= half_h {
+                if wv { 0 } else { half_h - 1 }
+            } else {
+                i + 1
+            };
+
+            let (row, adj) = (at(i), at(j));
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified at runtime above.
+                if !texture_simd::verify_half_res_row_avx2(line, row, adj, limit, wu) {
+                    return 0;
+                }
+                continue;
+            }
+            if !line
+                .iter()
+                .enumerate()
+                .all(|(x, &p)| check_half_res_pixel(p, row, adj, x, limit, wu))
+            {
+                return 0;
+            }
+        }
+
+        std::ptr::copy_nonoverlapping(half.as_ptr().cast::<u8>(), out_half_rgba_ptr, n);
+        1
+    }))
+    .unwrap_or(0)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod texture_simd {
+    use super::{check_half_res_pixel, is_single_channel_r_scalar, Pixel};
+
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn is_single_channel_r_avx2(p: &[Pixel]) -> bool {
+        let (blocks, tail) = p.as_chunks::<8>();
+        let mask_r = _mm256_set1_epi32(255);
+        let mul_rgb = _mm256_set1_epi32(0x010101);
+        let alpha_ff = _mm256_set1_epi32(-16777216);
+
+        for block in blocks {
+            let v = _mm256_loadu_si256(block.as_ptr().cast());
+            let r = _mm256_and_si256(v, mask_r);
+            let expected = _mm256_or_si256(_mm256_mullo_epi32(r, mul_rgb), alpha_ff);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, expected)) != -1 {
+                return false;
+            }
+        }
+        is_single_channel_r_scalar(tail)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn verify_half_res_row_avx2(
+        line: &[Pixel],
+        row: &[Pixel],
+        adj: &[Pixel],
+        limit: u16,
+        wrap_u_repeat: bool,
+    ) -> bool {
+        if !check_half_res_pixel(line[0], row, adj, 0, limit, wrap_u_repeat) {
+            return false;
+        }
+
+        let dup = |p: *const Pixel| {
+            let v = _mm_loadl_epi64(p.cast());
+            _mm256_cvtepu8_epi16(_mm_unpacklo_epi32(v, v))
+        };
+
+        let weights = _mm256_setr_epi64x(
+            0x0003000300030003,
+            0x0001000100010001,
+            0x0003000300030003,
+            0x0001000100010001,
+        );
+        let other = _mm256_sub_epi16(_mm256_set1_epi16(4), weights);
+        let v_three = _mm256_set1_epi16(3);
+        let v_limit = _mm256_set1_epi16(limit as i16);
+
+        let mut x = 1usize;
+        while x + 4 < line.len() {
+            let horizontal = |r: &[Pixel]| {
+                let p = r.as_ptr().add(x / 2);
+                _mm256_add_epi16(
+                    _mm256_mullo_epi16(dup(p), weights),
+                    _mm256_mullo_epi16(dup(p.add(1)), other),
+                )
+            };
+
+            let v = _mm256_add_epi16(
+                _mm256_mullo_epi16(horizontal(row), v_three),
+                horizontal(adj),
+            );
+            let src = _mm_loadu_si128(line.as_ptr().add(x).cast());
+            let scaled = _mm256_slli_epi16::<4>(_mm256_cvtepu8_epi16(src));
+            let diff = _mm256_abs_epi16(_mm256_sub_epi16(v, scaled));
+
+            if _mm256_movemask_epi8(_mm256_cmpgt_epi16(diff, v_limit)) != 0 {
+                return false;
+            }
+            x += 4;
+        }
+
+        (x..line.len()).all(|k| check_half_res_pixel(line[k], row, adj, k, limit, wrap_u_repeat))
+    }
+}
+
+/// Pack axis-aligned rectangles (translation only, no rotation) into the smallest
+/// power-of-two canvas `(out_w, out_h)` strictly smaller than `(orig_w, orig_h)`
+/// with `align`-aligned origins and at least `gutter` pixels between adjacent islands.
+/// Writes `out_xy` and `out_wh` ONLY on accept (return 0).
+/// Returns: 0 = packed strictly smaller than `(orig_w, orig_h)`, 1 = no area gain, -1 = invalid, -2 = cannot fit, -3 = panic.
+#[no_mangle]
+pub unsafe extern "C" fn zl_pack_rects_pot(
+    rects_wh_ptr: *const u32,
+    rect_count: u32,
+    orig_w: u32,
+    orig_h: u32,
+    align: u32,
+    gutter: u32,
+    out_xy_ptr: *mut u32,
+    out_wh_ptr: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if rects_wh_ptr.is_null()
+            || out_xy_ptr.is_null()
+            || out_wh_ptr.is_null()
+            || rect_count == 0
+            || orig_w == 0
+            || orig_h == 0
+            || align == 0
+        {
+            return -1;
+        }
+        let n = rect_count as usize;
+        let Some(pair_len) = n.checked_mul(2) else {
+            return -1;
+        };
+        if !fits_slice::<u32>(pair_len) {
+            return -1;
+        }
+
+        let wh_flat = slice::from_raw_parts(rects_wh_ptr, pair_len);
+        let out_xy = slice::from_raw_parts_mut(out_xy_ptr, pair_len);
+        let out_wh = slice::from_raw_parts_mut(out_wh_ptr, 2);
+
+        let mut rects = Vec::new();
+        if rects.try_reserve_exact(n).is_err() {
+            return -2;
+        }
+        for i in 0..n {
+            let rw = wh_flat[i * 2];
+            let rh = wh_flat[i * 2 + 1];
+            if rw == 0 || rh == 0 {
+                return -1;
+            }
+            rects.push((rw, rh));
+        }
+
+        let Some((new_w, new_h, pos)) = shelf_pack_aligned(&rects, align, gutter) else {
+            return -2;
+        };
+
+        if (new_w as u64) * (new_h as u64) >= (orig_w as u64) * (orig_h as u64) {
+            return 1;
+        }
+
+        out_wh[0] = new_w;
+        out_wh[1] = new_h;
+        for (i, &(px, py)) in pos.iter().enumerate() {
+            out_xy[i * 2] = px;
+            out_xy[i * 2 + 1] = py;
+        }
+        0
+    }))
+    .unwrap_or(-3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1225,135 @@ mod tests {
         );
         assert_eq!(bg, [0, 0, 0, 255]);
         assert_eq!(bbox, [12, 30, 25, 41]);
+    }
+
+    #[test]
+    fn single_channel_r_avx2_and_scalar_exact() {
+        let mut buf = vec![0u8; (64 + 5) * 4];
+        for (i, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = (i * 3) as u8;
+            *px = [v, v, v, 255];
+        }
+        assert_eq!(unsafe { zl_check_single_channel_r_rgba8(buf.as_ptr(), (buf.len() / 4) as u32) }, 1);
+        assert!(is_single_channel_r_scalar(buf.as_chunks::<4>().0));
+
+        // Tail alpha != 255 must reject
+        let last = buf.len() - 1;
+        buf[last] = 254;
+        assert_eq!(unsafe { zl_check_single_channel_r_rgba8(buf.as_ptr(), (buf.len() / 4) as u32) }, 0);
+        assert!(!is_single_channel_r_scalar(buf.as_chunks::<4>().0));
+
+        // Restore alpha, perturb G in SIMD body -> must reject
+        buf[last] = 255;
+        buf[17 * 4 + 1] = buf[17 * 4].wrapping_add(1);
+        assert_eq!(unsafe { zl_check_single_channel_r_rgba8(buf.as_ptr(), (buf.len() / 4) as u32) }, 0);
+        assert!(!is_single_channel_r_scalar(buf.as_chunks::<4>().0));
+    }
+
+    #[test]
+    fn lossless_half_res_exact_and_rejects_sharp_1px() {
+        // 1. Construct a 32x32 smooth horizontal+vertical gradient with clamp edges -> exact bilinear at max_err=1,
+        //    and a 32x32 constant image -> exact at max_err=0.
+        let (w, h) = (32usize, 32usize);
+        let mut solid = vec![0u8; w * h * 4];
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [100, 150, 200, 255];
+        }
+        let mut half = vec![0u8; (w / 2) * (h / 2) * 4];
+        assert_eq!(
+            unsafe { zl_check_lossless_half_res_rgba8(solid.as_ptr(), w as u32, h as u32, 0, 0, 0, half.as_mut_ptr()) },
+            1
+        );
+        assert!(half.as_chunks::<4>().0.iter().all(|&p| p == [100, 150, 200, 255]));
+
+        // 2. Single sharp 1px dot in the middle must be REJECTED at max_err=1!
+        let mut sharp = solid.clone();
+        let mid = (15 * w + 15) * 4;
+        sharp[mid..mid + 4].copy_from_slice(&[255, 255, 255, 255]);
+        let mut out_untouched = vec![0xAAu8; (w / 2) * (h / 2) * 4];
+        assert_eq!(
+            unsafe { zl_check_lossless_half_res_rgba8(sharp.as_ptr(), w as u32, h as u32, 1, 0, 0, out_untouched.as_mut_ptr()) },
+            0
+        );
+        // Output buffer must remain untouched on reject!
+        assert!(out_untouched.iter().all(|&b| b == 0xAA));
+
+        // 3. Smooth linear ramp along X: step 2/px -> exact bilinear under Clamp (edge err=1 <= 1),
+        //    but REJECTED under Repeat because x=0 wraps to x=31 (0 vs 62)!
+        let mut ramp = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = (x * 2) as u8;
+                let idx = (y * w + x) * 4;
+                ramp[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        assert_eq!(
+            unsafe { zl_check_lossless_half_res_rgba8(ramp.as_ptr(), w as u32, h as u32, 1, 0, 0, half.as_mut_ptr()) },
+            1
+        );
+        assert_eq!(
+            unsafe { zl_check_lossless_half_res_rgba8(ramp.as_ptr(), w as u32, h as u32, 1, 1, 0, half.as_mut_ptr()) },
+            0
+        );
+
+        // 3b. Explicit AVX2 vs scalar parity check on interior & edge pixels.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if is_x86_feature_detected!("avx2") {
+            let src_px = ramp.as_chunks::<4>().0;
+            let half_px = half.as_chunks::<4>().0;
+            let stride = w / 2;
+            for limit in [0u16, 16, 32] {
+                for wu in [false, true] {
+                    let avx = unsafe {
+                        texture_simd::verify_half_res_row_avx2(
+                            &src_px[0..w],
+                            &half_px[0..stride],
+                            &half_px[0..stride],
+                            limit,
+                            wu,
+                        )
+                    };
+                    let sca = (0..w).all(|x| {
+                        check_half_res_pixel(src_px[x], &half_px[0..stride], &half_px[0..stride], x, limit, wu)
+                    });
+                    assert_eq!(avx, sca, "AVX2 vs scalar mismatch for limit={limit}, wu={wu}");
+                }
+            }
+        }
+
+        // 4. Odd dimensions must be rejected safely.
+        let odd = [0u8; 3 * 4 * 4];
+        assert_eq!(
+            unsafe { zl_check_lossless_half_res_rgba8(odd.as_ptr(), 3, 4, 0, 0, 0, half.as_mut_ptr()) },
+            0
+        );
+    }
+
+    #[test]
+    fn pack_rects_pot_packs_sparse_costume_smaller_without_overlap() {
+        // 4 islands of 200x200 inside a 2048x2048 canvas -> must fit into 512x512 with align=4, gutter=8.
+        let wh = [200u32, 200, 200, 200, 200, 200, 200, 200];
+        let mut out_xy = [0u32; 8];
+        let mut out_wh = [0u32; 2];
+        let rc = unsafe {
+            zl_pack_rects_pot(wh.as_ptr(), 4, 2048, 2048, 4, 8, out_xy.as_mut_ptr(), out_wh.as_mut_ptr())
+        };
+        assert_eq!(rc, 0);
+        assert!(out_wh[0] <= 512 && out_wh[1] <= 512);
+        // Check non-overlap & alignment & bounds
+        for i in 0..4 {
+            let (xi, yi) = (out_xy[i * 2], out_xy[i * 2 + 1]);
+            assert_eq!(xi % 4, 0);
+            assert_eq!(yi % 4, 0);
+            assert!(xi + 200 <= out_wh[0]);
+            assert!(yi + 200 <= out_wh[1]);
+            for j in (i + 1)..4 {
+                let (xj, yj) = (out_xy[j * 2], out_xy[j * 2 + 1]);
+                let separated = xi + 200 + 8 <= xj || xj + 200 + 8 <= xi
+                    || yi + 200 + 8 <= yj || yj + 200 + 8 <= yi;
+                assert!(separated, "islands {i} and {j} overlap or violate gutter");
+            }
+        }
     }
 }
