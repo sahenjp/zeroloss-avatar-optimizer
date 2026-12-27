@@ -1,0 +1,17 @@
+{
+  "name": "ZeroLoss.Editor",
+  "rootNamespace": "ZeroLoss.Editor",
+  "references": [
+    "ZeroLoss.Runtime",
+    "nadena.dev.ndmf",
+    "VRC.SDKBase",
+    "VRC.SDK3A"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "autoReferenced": false
+}

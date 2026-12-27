@@ -1,0 +1,16 @@
+{
+  "name": "com.zeroloss.optimizer",
+  "displayName": "ZeroLoss Avatar Optimizer",
+  "version": "0.1.0",
+  "unity": "2022.3",
+  "license": "MIT",
+  "description": "Non-destructive NDMF avatar optimizer for VRChat. Preserves appearance, movement, gimmicks, and original project assets. Uses Rust/SIMD on supported platforms with automatic C# fallback.",
+  "keywords": ["vrchat", "avatar", "optimizer", "ndmf", "alcom", "rust", "simd"],
+  "author": {
+    "name": "ZeroLoss"
+  },
+  "vpmDependencies": {
+    "com.vrchat.avatars": ">=3.7.0",
+    "nadena.dev.ndmf": ">=1.5.0"
+  }
+}

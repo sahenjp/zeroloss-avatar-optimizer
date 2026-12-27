@@ -1,0 +1,167 @@
+using System;
+using System.Runtime.InteropServices;
+
+namespace ZeroLoss.Editor
+{
+    internal static class NativeBridge
+    {
+        private const string DllName = "zeroloss_native";
+        private static bool? _nativeAvailable;
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int zl_classify_sparse_blendshapes(
+            float[] deltasPosXyz,
+            float[] deltasNrmXyz,
+            uint vertCount,
+            uint numKeys,
+            float eps,
+            [Out] byte[] outActiveMask
+        );
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int zl_prune_unreachable_colliders(
+            float[] pbSphere,
+            float[] colSpheres,
+            byte[] colMovableFlags,
+            uint colCount,
+            float safetyMargin,
+            [Out] byte[] outKeepMask
+        );
+
+        internal static bool IsNativeAvailable()
+        {
+            if (_nativeAvailable.HasValue) return _nativeAvailable.Value;
+            try
+            {
+                var d = new float[3];
+                var m = new byte[1];
+                var pb = new float[4];
+                var col = new float[4];
+                var keep = new byte[1];
+                _nativeAvailable =
+                    zl_classify_sparse_blendshapes(d, null, 1, 1, 1e-6f, m) == 0 &&
+                    zl_prune_unreachable_colliders(pb, col, null, 1, 0.0f, keep) == 0;
+            }
+            catch (DllNotFoundException) { _nativeAvailable = false; }
+            catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+            catch (BadImageFormatException) { _nativeAvailable = false; }
+            return _nativeAvailable.Value;
+        }
+
+        internal static bool ClassifySparseBlendShapes(
+            float[] deltasPosXyz,
+            float[] deltasNrmXyz,
+            int vertCount,
+            int numKeys,
+            float eps,
+            byte[] outActiveMask)
+        {
+            if (deltasPosXyz == null || outActiveMask == null || vertCount <= 0 || numKeys <= 0)
+                return false;
+            if (float.IsNaN(eps) || float.IsInfinity(eps) || eps < 0f)
+                return false;
+
+            long expected = (long)vertCount * numKeys * 3L;
+            if (deltasPosXyz.LongLength < expected || outActiveMask.Length < vertCount)
+                return false;
+            if (deltasNrmXyz != null && deltasNrmXyz.LongLength < expected)
+                return false;
+
+            if (IsNativeAvailable())
+            {
+                try
+                {
+                    return zl_classify_sparse_blendshapes(
+                        deltasPosXyz, deltasNrmXyz, (uint)vertCount, (uint)numKeys, eps, outActiveMask) == 0;
+                }
+                catch (DllNotFoundException) { _nativeAvailable = false; }
+                catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+                catch (BadImageFormatException) { _nativeAvailable = false; }
+            }
+
+            Array.Clear(outActiveMask, 0, vertCount);
+            double epsSq = (double)eps * eps;
+            for (int k = 0; k < numKeys; k++)
+            {
+                long baseIdx = (long)k * vertCount * 3L;
+                for (int v = 0; v < vertCount; v++)
+                {
+                    if (outActiveMask[v] != 0) continue;
+                    long idx = baseIdx + (long)v * 3L;
+                    double dx = deltasPosXyz[idx];
+                    double dy = deltasPosXyz[idx + 1];
+                    double dz = deltasPosXyz[idx + 2];
+                    if (!(dx * dx + dy * dy + dz * dz <= epsSq))
+                    {
+                        outActiveMask[v] = 1;
+                        continue;
+                    }
+                    if (deltasNrmXyz != null)
+                    {
+                        double nx = deltasNrmXyz[idx];
+                        double ny = deltasNrmXyz[idx + 1];
+                        double nz = deltasNrmXyz[idx + 2];
+                        if (!(nx * nx + ny * ny + nz * nz <= epsSq))
+                            outActiveMask[v] = 1;
+                    }
+                }
+            }
+            return true;
+        }
+
+        internal static bool PruneUnreachableColliders(
+            float[] pbSphere,
+            float[] colSpheres,
+            byte[] colMovableFlags,
+            int colCount,
+            float safetyMargin,
+            byte[] outKeepMask)
+        {
+            if (pbSphere == null || pbSphere.Length < 4 || colSpheres == null || outKeepMask == null || colCount <= 0)
+                return false;
+            if (float.IsNaN(safetyMargin) || float.IsInfinity(safetyMargin) || safetyMargin < 0f)
+                return false;
+            if (colSpheres.LongLength < (long)colCount * 4L || outKeepMask.Length < colCount)
+                return false;
+            if (colMovableFlags != null && colMovableFlags.Length < colCount)
+                return false;
+
+            if (IsNativeAvailable())
+            {
+                try
+                {
+                    return zl_prune_unreachable_colliders(
+                        pbSphere, colSpheres, colMovableFlags, (uint)colCount, safetyMargin, outKeepMask) == 0;
+                }
+                catch (DllNotFoundException) { _nativeAvailable = false; }
+                catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+                catch (BadImageFormatException) { _nativeAvailable = false; }
+            }
+
+            double px = pbSphere[0], py = pbSphere[1], pz = pbSphere[2], pr = pbSphere[3];
+            double margin = safetyMargin;
+            for (int i = 0; i < colCount; i++)
+            {
+                if (colMovableFlags != null && colMovableFlags[i] != 0)
+                {
+                    outKeepMask[i] = 1;
+                    continue;
+                }
+                int b = i * 4;
+                double reach = pr + colSpheres[b + 3] + margin;
+                if (double.IsNaN(reach) || double.IsInfinity(reach))
+                {
+                    outKeepMask[i] = 1;
+                    continue;
+                }
+                if (reach < 0.0) reach = 0.0;
+                double dx = colSpheres[b] - px;
+                double dy = colSpheres[b + 1] - py;
+                double dz = colSpheres[b + 2] - pz;
+                double d2 = dx * dx + dy * dy + dz * dz;
+                outKeepMask[i] = (byte)(!(d2 > reach * reach) ? 1 : 0);
+            }
+            return true;
+        }
+    }
+}

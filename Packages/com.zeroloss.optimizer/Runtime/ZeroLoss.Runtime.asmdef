@@ -1,0 +1,11 @@
+{
+  "name": "ZeroLoss.Runtime",
+  "rootNamespace": "ZeroLoss",
+  "references": [
+    "VRC.SDKBase"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "autoReferenced": true
+}
