@@ -49,6 +49,15 @@ namespace ZeroLoss.Editor
             uint byteLen
         );
 
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int zl_find_non_border_bbox_rgba8(
+            byte[] rgba,
+            uint width,
+            uint height,
+            [Out] uint[] outBbox4,
+            [Out] byte[] outBg4
+        );
+
         internal static bool IsNativeAvailable()
         {
             if (_nativeAvailable.HasValue) return _nativeAvailable.Value;
@@ -61,12 +70,14 @@ namespace ZeroLoss.Editor
                 var keep = new byte[1];
                 var px = new byte[4];
                 var outPx = new byte[4];
+                var bbox = new uint[4];
                 _nativeAvailable =
                     zl_classify_sparse_blendshapes(d, null, 1, 1, 1e-6f, m) == 0 &&
                     zl_prune_unreachable_colliders(pb, col, null, 1, 0.0f, keep) == 0 &&
                     zl_is_uniform_rgba8(px, 1, outPx) == 1 &&
                     zl_hash_bytes(px, 4, out _) == 0 &&
-                    zl_bytes_equal_exact(px, outPx, 4) == 1;
+                    zl_bytes_equal_exact(px, outPx, 4) == 1 &&
+                    zl_find_non_border_bbox_rgba8(px, 1, 1, bbox, outPx) == 0;
             }
             catch (DllNotFoundException) { _nativeAvailable = false; }
             catch (EntryPointNotFoundException) { _nativeAvailable = false; }
@@ -258,6 +269,58 @@ namespace ZeroLoss.Editor
             }
             for (int i = 0; i < a.Length; i++)
                 if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        internal static bool FindNonBorderBboxRgba8(
+            byte[] rgba, int width, int height, out int minX, out int minY, out int maxX, out int maxY, byte[] outBg4)
+        {
+            minX = minY = maxX = maxY = 0;
+            if (rgba == null || outBg4 == null || width <= 0 || height <= 0 || outBg4.Length < 4)
+                return false;
+            if (rgba.LongLength < (long)width * height * 4L)
+                return false;
+
+            if (IsNativeAvailable())
+            {
+                try
+                {
+                    var bbox = new uint[4];
+                    int rc = zl_find_non_border_bbox_rgba8(rgba, (uint)width, (uint)height, bbox, outBg4);
+                    if (rc == 1)
+                    {
+                        minX = (int)bbox[0]; minY = (int)bbox[1]; maxX = (int)bbox[2]; maxY = (int)bbox[3];
+                        return true;
+                    }
+                    if (rc == 0) return false;
+                }
+                catch (DllNotFoundException) { _nativeAvailable = false; }
+                catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+                catch (BadImageFormatException) { _nativeAvailable = false; }
+            }
+
+            byte r = rgba[0], g = rgba[1], b = rgba[2], a = rgba[3];
+            outBg4[0] = r; outBg4[1] = g; outBg4[2] = b; outBg4[3] = a;
+            int lx = width, ly = height, hx = 0, hy = 0;
+            bool found = false;
+            for (int y = 0; y < height; y++)
+            {
+                int row = y * width * 4;
+                for (int x = 0; x < width; x++)
+                {
+                    int i = row + x * 4;
+                    if (rgba[i] != r || rgba[i + 1] != g || rgba[i + 2] != b || rgba[i + 3] != a)
+                    {
+                        found = true;
+                        if (x < lx) lx = x;
+                        if (x > hx) hx = x;
+                        if (y < ly) ly = y;
+                        if (y > hy) hy = y;
+                    }
+                }
+            }
+            if (!found) return false;
+            minX = lx; minY = ly; maxX = hx; maxY = hy;
             return true;
         }
     }

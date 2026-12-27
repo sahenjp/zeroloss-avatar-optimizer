@@ -620,6 +620,86 @@ pub unsafe extern "C" fn zl_bytes_equal_exact(a_ptr: *const u8, b_ptr: *const u8
     .unwrap_or(-3)
 }
 
+/// Find tight bounding box `[min_x, min_y, max_x, max_y]` (inclusive) of all RGBA8 pixels
+/// that differ from the top-left corner pixel (`out_bg4`).
+/// Returns: 1 = non-empty bbox found, 0 = all pixels equal bg (uniform), -1 = invalid, -3 = panic.
+#[no_mangle]
+pub unsafe extern "C" fn zl_find_non_border_bbox_rgba8(
+    rgba_ptr: *const u8,
+    width: u32,
+    height: u32,
+    out_bbox4_ptr: *mut u32,
+    out_bg4_ptr: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if rgba_ptr.is_null()
+            || out_bbox4_ptr.is_null()
+            || out_bg4_ptr.is_null()
+            || width == 0
+            || height == 0
+        {
+            return -1;
+        }
+        let Some(byte_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return -1;
+        };
+        if !fits_slice::<u8>(byte_len) {
+            return -1;
+        }
+
+        let data = slice::from_raw_parts(rgba_ptr, byte_len);
+        let bg = [data[0], data[1], data[2], data[3]];
+        let w = width as usize;
+        let h = height as usize;
+
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut found = false;
+
+        for y in 0..h {
+            let row = &data[y * w * 4..(y + 1) * w * 4];
+            if is_uniform_rgba8_slice(row, bg) {
+                continue;
+            }
+            for (x, &px) in row.as_chunks::<4>().0.iter().enumerate() {
+                if px != bg {
+                    found = true;
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
+                    if y < min_y {
+                        min_y = y;
+                    }
+                    if y > max_y {
+                        max_y = y;
+                    }
+                }
+            }
+        }
+
+        let out_bg = slice::from_raw_parts_mut(out_bg4_ptr, 4);
+        out_bg.copy_from_slice(&bg);
+        if !found {
+            return 0;
+        }
+        let out_bbox = slice::from_raw_parts_mut(out_bbox4_ptr, 4);
+        out_bbox[0] = min_x as u32;
+        out_bbox[1] = min_y as u32;
+        out_bbox[2] = max_x as u32;
+        out_bbox[3] = max_y as u32;
+        1
+    }))
+    .unwrap_or(-3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +882,34 @@ mod tests {
         assert_eq!(unsafe { zl_bytes_equal_exact(a.as_ptr(), b.as_ptr(), a.len() as u32) }, 1);
         b[1999] = 78;
         assert_eq!(unsafe { zl_bytes_equal_exact(a.as_ptr(), b.as_ptr(), a.len() as u32) }, 0);
+    }
+
+    #[test]
+    fn find_non_border_bbox_exact() {
+        let (w, h) = (64usize, 64usize);
+        let mut img = vec![0u8; w * h * 4];
+        for px in img.as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 255];
+        }
+        let mut bbox = [0u32; 4];
+        let mut bg = [0u8; 4];
+        // Uniform -> returns 0
+        assert_eq!(
+            unsafe { zl_find_non_border_bbox_rgba8(img.as_ptr(), w as u32, h as u32, bbox.as_mut_ptr(), bg.as_mut_ptr()) },
+            0
+        );
+        // Paint sparse eye region [12..25, 30..41]
+        for y in 30..=41 {
+            for x in 12..=25 {
+                let idx = (y * w + x) * 4;
+                img[idx..idx + 4].copy_from_slice(&[200, 150, 255, 255]);
+            }
+        }
+        assert_eq!(
+            unsafe { zl_find_non_border_bbox_rgba8(img.as_ptr(), w as u32, h as u32, bbox.as_mut_ptr(), bg.as_mut_ptr()) },
+            1
+        );
+        assert_eq!(bg, [0, 0, 0, 255]);
+        assert_eq!(bbox, [12, 30, 25, 41]);
     }
 }

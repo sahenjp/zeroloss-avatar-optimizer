@@ -91,7 +91,10 @@ namespace ZeroLoss.Editor
                         }
 
                         if (doCrop)
+                        {
                             SafeRun("CropUnusedTextureUvRegions", () => CropUnusedTextureUvRegions(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatProps));
+                            SafeRun("CropSparseBorderClampTextures", () => CropSparseBorderClampTextures(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatProps));
+                        }
 
                         if (doRigid)
                             SafeRun("ConvertRigidSkinnedMeshes", () => ConvertRigidSkinnedMeshes(ctx.AvatarRootObject, allAnimatedPaths));
@@ -2767,6 +2770,218 @@ namespace ZeroLoss.Editor
                 catch (Exception ex)
                 {
                     Debug.LogWarning($"[ZeroLoss] Skipping 1:1 UV crop on '{kv.Key?.name}': {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Sparse Border-Clamp ST Cropping (zero mesh UV modification, 1:1 texel density):
+        /// For secondary/overlay textures (e.g. _Main2ndTex, _Emission2ndMap, _GlitterColorTex)
+        /// that have their own _ST (not [NoScaleOffset]) and consist mostly of a constant background
+        /// color (e.g. >90% black outside an eye region), crops to the tight non-background bbox
+        /// with a guaranteed pure-background clamp border and adjusts only that property's Scale/Offset.
+        /// Pixels inside the active region sample 1:1 original texels; outside pixels clamp to the
+        /// exact constant background border color.
+        /// </summary>
+        internal static void CropSparseBorderClampTextures(
+            GameObject root, HashSet<string> matSwapAnimatedPaths, HashSet<string> animatedMatProps)
+        {
+            var texOwners = new Dictionary<Texture2D, HashSet<Material>>();
+            var matRenderers = new Dictionary<Material, List<(Renderer r, Mesh mesh, int sub)>>();
+            var blockedMats = new HashSet<Material>();
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null || r.sharedMaterials == null) continue;
+                string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
+                bool blocked = IsPathOrHierarchyAnimated(relPath, matSwapAnimatedPaths);
+                Mesh mesh = GetRendererMesh(r);
+
+                for (int s = 0; s < r.sharedMaterials.Length; s++)
+                {
+                    var mat = r.sharedMaterials[s];
+                    if (mat == null || mat.shader == null) continue;
+                    if (blocked || mesh == null) blockedMats.Add(mat);
+                    if (mesh != null && s < mesh.subMeshCount)
+                    {
+                        if (!matRenderers.TryGetValue(mat, out var list)) { list = new List<(Renderer, Mesh, int)>(); matRenderers[mat] = list; }
+                        list.Add((r, mesh, s));
+                    }
+                    int pc = ShaderUtil.GetPropertyCount(mat.shader);
+                    for (int p = 0; p < pc; p++)
+                    {
+                        if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
+                        var t = mat.GetTexture(ShaderUtil.GetPropertyName(mat.shader, p)) as Texture2D;
+                        if (t == null) continue;
+                        if (!texOwners.TryGetValue(t, out var set)) { set = new HashSet<Material>(); texOwners[t] = set; }
+                        set.Add(mat);
+                    }
+                }
+            }
+
+            foreach (var kv in matRenderers)
+            {
+                try
+                {
+                    var origMat = kv.Key;
+                    var users = kv.Value;
+                    if (blockedMats.Contains(origMat) || users.Count == 0) continue;
+
+                    // Verify all submesh UVs stay inside [0, 1] so Repeat->Clamp never changes wrapping behavior.
+                    bool uvsInUnitSquare = true;
+                    foreach (var (_, mesh, sub) in users)
+                    {
+                        if (!mesh.isReadable || !AllSubmeshesAreTriangles(mesh)
+                            || !mesh.HasVertexAttribute(VertexAttribute.TexCoord0))
+                        {
+                            uvsInUnitSquare = false;
+                            break;
+                        }
+                        var uvs = new List<Vector2>();
+                        mesh.GetUVs(0, uvs);
+                        if (uvs.Count != mesh.vertexCount) { uvsInUnitSquare = false; break; }
+                        var tris = mesh.GetTriangles(sub);
+                        for (int i = 0; i < tris.Length; i++)
+                        {
+                            Vector2 uv = uvs[tris[i]];
+                            if (float.IsNaN(uv.x) || float.IsNaN(uv.y) || uv.x < -1e-3f || uv.x > 1f + 1e-3f || uv.y < -1e-3f || uv.y > 1f + 1e-3f)
+                            {
+                                uvsInUnitSquare = false;
+                                break;
+                            }
+                        }
+                        if (!uvsInUnitSquare) break;
+                    }
+                    if (!uvsInUnitSquare) continue;
+
+                    var shader = origMat.shader;
+                    int propCount = shader.GetPropertyCount();
+                    var swaps = new List<(string prop, Texture2D cropped, Vector2 scale, Vector2 offset)>();
+
+                    for (int p = 0; p < propCount; p++)
+                    {
+                        if (shader.GetPropertyType(p) != ShaderPropertyType.Texture) continue;
+                        // Must have its own independent _ST (skip [NoScaleOffset] properties!).
+                        if ((shader.GetPropertyFlags(p) & ShaderPropertyFlags.NoScaleOffset) != 0) continue;
+
+                        string pname = shader.GetPropertyName(p);
+                        // Never touch _MainTex (its _ST is shared by lilToon masks) or non-UV0 utility maps.
+                        if (pname == "_MainTex" || pname == "_BaseMap" || pname == "_BaseColorMap" || IsNonUv0UtilityTextureProp(pname))
+                            continue;
+                        if (animatedMatProps.Contains(pname) || animatedMatProps.Contains(pname + "_ST") || animatedMatProps.Contains(pname + "_ScrollRotate"))
+                            continue;
+                        if (origMat.HasProperty(pname + "_ScrollRotate") && origMat.GetVector(pname + "_ScrollRotate") != Vector4.zero)
+                            continue;
+                        if (origMat.HasProperty(pname + "_UVMode") && origMat.GetFloat(pname + "_UVMode") != 0f)
+                            continue;
+                        if (pname == "_Main2ndTex" && origMat.HasProperty("_Main2ndTexIsDecal") && origMat.GetFloat("_Main2ndTexIsDecal") != 0f)
+                            continue;
+                        if (pname == "_Main3rdTex" && origMat.HasProperty("_Main3rdTexIsDecal") && origMat.GetFloat("_Main3rdTexIsDecal") != 0f)
+                            continue;
+
+                        var tex = origMat.GetTexture(pname) as Texture2D;
+                        if (tex == null || (tex.width < 256 && tex.height < 256) || !CanSafelyCollapseUniform(tex))
+                            continue;
+                        // Only crop textures owned exclusively by this material so VRAM strictly drops.
+                        if (!texOwners.TryGetValue(tex, out var owners) || owners.Count != 1)
+                            continue;
+                        if (origMat.GetTextureScale(pname) != Vector2.one || origMat.GetTextureOffset(pname) != Vector2.zero)
+                            continue;
+
+                        var bytes = TryReadRgba8Bytes(tex);
+                        if (bytes == null) continue;
+
+                        var bg = new byte[4];
+                        if (!NativeBridge.FindNonBorderBboxRgba8(bytes, tex.width, tex.height, out int minX, out int minY, out int maxX, out int maxY, bg))
+                            continue;
+
+                        // Require at least 2px pure-bg margin on all 4 outer edges of the original texture
+                        // so Clamp outside the crop window is guaranteed mathematically identical to original!
+                        if (minX < 2 || minY < 2 || maxX > tex.width - 3 || maxY > tex.height - 3)
+                            continue;
+
+                        const int pad = 4;
+                        int cx0 = Math.Max(0, minX - pad);
+                        int cy0 = Math.Max(0, minY - pad);
+                        int cx1 = Math.Min(tex.width, maxX + 1 + pad);
+                        int cy1 = Math.Min(tex.height, maxY + 1 + pad);
+                        int newW = NextPow2(cx1 - cx0, 32);
+                        int newH = NextPow2(cy1 - cy0, 32);
+                        if ((long)newW * newH > (long)tex.width * tex.height / 2L)
+                            continue;
+
+                        // Center the POT window over [minX..maxX, minY..maxY] while keeping >=2px bg border on all 4 sides.
+                        int x0 = Math.Max(0, Math.Min(tex.width - newW, (minX + maxX + 1 - newW) / 2));
+                        int y0 = Math.Max(0, Math.Min(tex.height - newH, (minY + maxY + 1 - newH) / 2));
+                        if (x0 > minX - 2 || y0 > minY - 2 || x0 + newW < maxX + 3 || y0 + newH < maxY + 3)
+                            continue;
+
+                        var dstPx = new Color32[newW * newH];
+                        for (int dy = 0; dy < newH; dy++)
+                        {
+                            int sy = y0 + dy;
+                            for (int dx = 0; dx < newW; dx++)
+                            {
+                                int sx = x0 + dx;
+                                int si = (sy * tex.width + sx) * 4;
+                                dstPx[dy * newW + dx] = new Color32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
+                            }
+                        }
+
+                        var cropped = new Texture2D(newW, newH, TextureFormat.RGBA32, tex.mipmapCount > 1, !tex.isDataSRGB);
+                        cropped.name = $"{tex.name}_SparseCrop_{newW}x{newH}";
+                        cropped.wrapModeU = TextureWrapMode.Clamp;
+                        cropped.wrapModeV = TextureWrapMode.Clamp;
+                        cropped.filterMode = tex.filterMode;
+                        cropped.anisoLevel = tex.anisoLevel;
+                        cropped.mipMapBias = tex.mipMapBias;
+                        cropped.SetPixels32(dstPx);
+                        cropped.Apply(tex.mipmapCount > 1, false);
+
+                        var dstFmt = ChooseHardwareCompressedFormat(tex, false);
+                        try { EditorUtility.CompressTexture(cropped, dstFmt, TextureCompressionQuality.Normal); }
+                        catch { /* verified via runtime mem below */ }
+                        cropped.Apply(false, makeNoLongerReadable: true);
+
+                        if (Profiler.GetRuntimeMemorySizeLong(cropped) >= Profiler.GetRuntimeMemorySizeLong(tex))
+                        {
+                            UnityEngine.Object.DestroyImmediate(cropped);
+                            continue;
+                        }
+
+                        double u0 = (double)x0 / tex.width;
+                        double v0 = (double)y0 / tex.height;
+                        double spanU = (double)newW / tex.width;
+                        double spanV = (double)newH / tex.height;
+                        var newScale = new Vector2((float)(1.0 / spanU), (float)(1.0 / spanV));
+                        var newOffset = new Vector2((float)(-u0 / spanU), (float)(-v0 / spanV));
+                        swaps.Add((pname, cropped, newScale, newOffset));
+                    }
+
+                    if (swaps.Count == 0) continue;
+
+                    var matClone = UnityEngine.Object.Instantiate(origMat);
+                    foreach (var (pname, cropped, sc, of) in swaps)
+                    {
+                        matClone.SetTexture(pname, cropped);
+                        matClone.SetTextureScale(pname, sc);
+                        matClone.SetTextureOffset(pname, of);
+                    }
+                    ObjectRegistry.RegisterReplacedObject(origMat, matClone);
+
+                    foreach (var (r, _, sub) in users)
+                    {
+                        var matsArr = r.sharedMaterials;
+                        if (sub < matsArr.Length)
+                        {
+                            matsArr[sub] = matClone;
+                            r.sharedMaterials = matsArr;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[ZeroLoss] Skipping sparse border-clamp crop on '{kv.Key?.name}': {ex.Message}");
                 }
             }
         }
