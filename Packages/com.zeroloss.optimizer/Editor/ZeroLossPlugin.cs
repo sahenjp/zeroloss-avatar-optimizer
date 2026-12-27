@@ -318,13 +318,55 @@ namespace ZeroLoss.Editor
 
         private static string ComputeMaterialSignature(Material mat)
         {
-            if (mat == null || mat.shader == null) return null;
+            if (mat == null || mat.shader == null || mat.shader.name == "Hidden/InternalErrorShader") return null;
             var sb = new System.Text.StringBuilder(256);
             sb.Append(mat.shader.GetInstanceID()).Append('|')
               .Append(mat.renderQueue).Append('|')
               .Append(mat.enableInstancing ? '1' : '0')
               .Append(mat.doubleSidedGI ? '1' : '0').Append('|')
-              .Append((int)mat.globalIlluminationFlags).Append('|');
+              .Append((int)mat.globalIlluminationFlags).Append('|')
+              .Append(mat.GetTag("RenderType", false)).Append('|')
+              .Append(mat.GetTag("Queue", false)).Append('|');
+
+            int passCount = mat.passCount;
+            for (int p = 0; p < passCount; p++)
+            {
+                string passName = mat.GetPassName(p);
+                sb.Append(passName).Append(':').Append(mat.GetShaderPassEnabled(passName) ? '1' : '0').Append(',');
+            }
+            // Also check standard Unity LightMode pass names & serialized disabled passes/custom override tags.
+            foreach (var lm in new[] { "ShadowCaster", "ForwardBase", "ForwardAdd", "Deferred", "Meta", "MotionVectors", "Always" })
+                sb.Append(lm).Append(':').Append(mat.GetShaderPassEnabled(lm) ? '1' : '0').Append(',');
+            try
+            {
+                using (var so = new SerializedObject(mat))
+                {
+                    var disabled = so.FindProperty("m_DisabledShaderPasses");
+                    if (disabled != null && disabled.isArray)
+                    {
+                        sb.Append("DP[");
+                        for (int i = 0; i < disabled.arraySize; i++)
+                            sb.Append(disabled.GetArrayElementAtIndex(i).stringValue).Append(',');
+                        sb.Append("]|");
+                    }
+                    var tags = so.FindProperty("stringTagMap");
+                    if (tags != null && tags.isArray)
+                    {
+                        sb.Append("TG[");
+                        for (int i = 0; i < tags.arraySize; i++)
+                        {
+                            var el = tags.GetArrayElementAtIndex(i);
+                            sb.Append(el.FindPropertyRelative("first")?.stringValue)
+                              .Append('=')
+                              .Append(el.FindPropertyRelative("second")?.stringValue)
+                              .Append(',');
+                        }
+                        sb.Append("]|");
+                    }
+                }
+            }
+            catch { }
+            sb.Append('|');
 
             var kw = mat.shaderKeywords;
             if (kw != null && kw.Length > 0)
@@ -498,6 +540,13 @@ namespace ZeroLoss.Editor
                 if (importer != null) return importer.textureType;
             }
             return TextureImporterType.Default;
+        }
+
+        private static bool IsFiniteBounds(Bounds b)
+        {
+            Vector3 c = b.center, e = b.extents;
+            return float.IsFinite(c.x) && float.IsFinite(c.y) && float.IsFinite(c.z)
+                && float.IsFinite(e.x) && float.IsFinite(e.y) && float.IsFinite(e.z);
         }
 
         private static bool IsBuiltInUnityAsset(UnityEngine.Object obj)
@@ -825,6 +874,7 @@ namespace ZeroLoss.Editor
         private static HashSet<string> CollectAnimatedPaths(GameObject root, bool visibilityAndMaterialsOnly)
         {
             var paths = new HashSet<string>();
+            var visitedControllers = new HashSet<(RuntimeAnimatorController, string)>();
 
             void ScanClip(AnimationClip clip, string prefix)
             {
@@ -852,7 +902,7 @@ namespace ZeroLoss.Editor
 
             void ScanController(RuntimeAnimatorController rac, string prefix)
             {
-                if (rac == null) return;
+                if (rac == null || !visitedControllers.Add((rac, prefix))) return;
                 if (rac is AnimatorOverrideController aoc)
                 {
                     var overrides = new List<KeyValuePair<AnimationClip, AnimationClip>>();
@@ -954,7 +1004,7 @@ namespace ZeroLoss.Editor
             out int boneIndex)
         {
             boneIndex = -1;
-            if (HasMoreThanFourBoneWeights(mesh))
+            if (mesh == null || !mesh.isReadable || mesh.vertexCount == 0 || HasMoreThanFourBoneWeights(mesh))
                 return false;
             if (smr.bones == null || smr.bones.Length == 0 || mesh.bindposes == null || mesh.bindposes.Length != smr.bones.Length)
                 return false;
@@ -987,14 +1037,14 @@ namespace ZeroLoss.Editor
             if (physBoneTransforms.Contains(targetBone))
                 return false;
 
-            // Require ~unit scale & positive world determinant (prevents 100x lilToon object-space outline bloat & flipped culling).
+            // NaN-safe unit scale & positive determinant checks (NaN fails <= and > comparisons safely).
             Vector3 ls = targetBone.lossyScale;
-            if (Mathf.Abs(ls.x - 1f) > 1e-3f || Mathf.Abs(ls.y - 1f) > 1e-3f || Mathf.Abs(ls.z - 1f) > 1e-3f)
+            if (!(Mathf.Abs(ls.x - 1f) <= 1e-3f) || !(Mathf.Abs(ls.y - 1f) <= 1e-3f) || !(Mathf.Abs(ls.z - 1f) <= 1e-3f))
                 return false;
-            if (targetBone.localToWorldMatrix.determinant <= 0f)
+            if (!(targetBone.localToWorldMatrix.determinant > 0f))
                 return false;
 
-            if (mesh.bindposes[firstBone].determinant <= 0f)
+            if (!(mesh.bindposes[firstBone].determinant > 0f))
                 return false;
 
             for (int i = 0; i < weights.Length; i++)
@@ -1079,18 +1129,24 @@ namespace ZeroLoss.Editor
                     }
 
                     // Preserve custom expanded bounds (e.g. vertex displacement shaders) by encapsulating original SMR bounds.
-                    Transform boundsSpace = smr.rootBone != null ? smr.rootBone : smr.transform;
-                    Bounds expanded = rigidMesh.bounds;
-                    Vector3 bc = smr.localBounds.center;
-                    Vector3 be = smr.localBounds.extents;
-                    for (int sx = -1; sx <= 1; sx += 2)
-                        for (int sy = -1; sy <= 1; sy += 2)
-                            for (int sz = -1; sz <= 1; sz += 2)
-                            {
-                                Vector3 worldCorner = boundsSpace.TransformPoint(bc + new Vector3(sx * be.x, sy * be.y, sz * be.z));
-                                expanded.Encapsulate(targetBone.InverseTransformPoint(worldCorner));
-                            }
-                    rigidMesh.bounds = expanded;
+                    if (IsFiniteBounds(smr.localBounds))
+                    {
+                        Transform boundsSpace = smr.rootBone != null ? smr.rootBone : smr.transform;
+                        Bounds expanded = rigidMesh.bounds;
+                        Vector3 bc = smr.localBounds.center;
+                        Vector3 be = smr.localBounds.extents;
+                        for (int sx = -1; sx <= 1; sx += 2)
+                            for (int sy = -1; sy <= 1; sy += 2)
+                                for (int sz = -1; sz <= 1; sz += 2)
+                                {
+                                    Vector3 worldCorner = boundsSpace.TransformPoint(bc + new Vector3(sx * be.x, sy * be.y, sz * be.z));
+                                    Vector3 localCorner = targetBone.InverseTransformPoint(worldCorner);
+                                    if (float.IsFinite(localCorner.x) && float.IsFinite(localCorner.y) && float.IsFinite(localCorner.z))
+                                        expanded.Encapsulate(localCorner);
+                                }
+                        if (IsFiniteBounds(expanded))
+                            rigidMesh.bounds = expanded;
+                    }
 
                     string hostName = GameObjectUtility.GetUniqueNameForSibling(targetBone, smr.name + "_Rigid");
                     var host = new GameObject(hostName);
@@ -1274,7 +1330,7 @@ namespace ZeroLoss.Editor
 
         private static bool CanSafelySplit(SkinnedMeshRenderer smr, Mesh mesh)
         {
-            if (mesh == null || mesh.blendShapeCount == 0 || !AllSubmeshesAreTriangles(mesh))
+            if (mesh == null || !mesh.isReadable || mesh.vertexCount == 0 || mesh.blendShapeCount == 0 || !AllSubmeshesAreTriangles(mesh))
                 return false;
             if (HasMoreThanFourBoneWeights(mesh))
                 return false;
@@ -1691,7 +1747,7 @@ namespace ZeroLoss.Editor
 
         private static int ComputeMaxBonesPerVertex(Mesh mesh)
         {
-            if (HasMoreThanFourBoneWeights(mesh)) return 4;
+            if (mesh == null || !mesh.isReadable || HasMoreThanFourBoneWeights(mesh)) return 4;
             var weights = mesh.boneWeights;
             if (weights == null || weights.Length == 0) return 4;
             int maxBones = 1;
@@ -1716,7 +1772,7 @@ namespace ZeroLoss.Editor
                     var smr = r as SkinnedMeshRenderer;
                     var mf = r is MeshRenderer ? r.GetComponent<MeshFilter>() : null;
                     var mesh = smr != null ? smr.sharedMesh : (mf != null ? mf.sharedMesh : null);
-                    if (mesh == null || !AllSubmeshesAreTriangles(mesh)) continue;
+                    if (mesh == null || !mesh.isReadable || mesh.vertexCount == 0 || !AllSubmeshesAreTriangles(mesh)) continue;
 
                     string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
                     bool matAnimated = IsPathOrHierarchyAnimated(relPath, visMatAnimatedPaths);
@@ -1793,7 +1849,8 @@ namespace ZeroLoss.Editor
                                 savedWeights[k] = smr.GetBlendShapeWeight(k);
 
                             smr.sharedMesh = optMesh;
-                            smr.localBounds = origBounds;
+                            if (IsFiniteBounds(origBounds))
+                                smr.localBounds = origBounds;
                             for (int k = 0; k < savedWeights.Length; k++)
                                 smr.SetBlendShapeWeight(k, savedWeights[k]);
                         }
