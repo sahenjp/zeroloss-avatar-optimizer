@@ -12,8 +12,12 @@ namespace ZeroLoss
     [AddComponentMenu("ZeroLoss/ZeroLoss Avatar Optimizer")]
     public sealed class ZeroLossOptimizer : MonoBehaviour, IEditorOnly
     {
+        [Header("Texture VRAM (Zero UV Change)")]
+        [Tooltip("Deduplicate byte-identical textures across materials and collapse solid single-color textures to 4x4 (0.0 visual diff, zero UV changes).")]
+        public bool optimizeTexturesLossless = true;
+
         [Header("Mesh & Skinning")]
-        [Tooltip("Split static vertices out of BlendShape SkinnedMeshRenderers and compact used bones/bindposes.")]
+        [Tooltip("Split static vertices out of BlendShape SkinnedMeshRenderers and compact used bones/bindposes (respects VRChat Performance Rank).")]
         public bool splitSparseBlendShapes = true;
 
         [Tooltip("Convert rigid single-bone SkinnedMeshRenderers (not on PhysBone chains) to MeshRenderers.")]

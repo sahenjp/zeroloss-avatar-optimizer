@@ -509,6 +509,117 @@ pub unsafe extern "C" fn zl_prune_unreachable_colliders(
     .unwrap_or(-3)
 }
 
+/// Check if every 4-byte RGBA pixel in `rgba_ptr` (`pixel_count * 4` bytes) is 100% identical.
+/// Uses AVX2 32-byte vector comparison when available, falling back to scalar on other CPUs.
+/// Returns: 1 = all pixels identical (writes RGBA to `out_rgba4`), 0 = non-uniform, -1 = invalid, -3 = panic.
+#[no_mangle]
+pub unsafe extern "C" fn zl_is_uniform_rgba8(
+    rgba_ptr: *const u8,
+    pixel_count: u32,
+    out_rgba4_ptr: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if rgba_ptr.is_null() || out_rgba4_ptr.is_null() || pixel_count == 0 {
+            return -1;
+        }
+        let Some(byte_len) = (pixel_count as usize).checked_mul(4) else {
+            return -1;
+        };
+        if !fits_slice::<u8>(byte_len) {
+            return -1;
+        }
+        let data = slice::from_raw_parts(rgba_ptr, byte_len);
+        let first = [data[0], data[1], data[2], data[3]];
+        let uniform = is_uniform_rgba8_slice(data, first);
+        if uniform {
+            let out = slice::from_raw_parts_mut(out_rgba4_ptr, 4);
+            out.copy_from_slice(&first);
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(-3)
+}
+
+#[inline]
+fn is_uniform_rgba8_slice(data: &[u8], first: [u8; 4]) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime above.
+            return unsafe { is_uniform_rgba8_avx2(data, first) };
+        }
+    }
+    is_uniform_rgba8_scalar(data, first)
+}
+
+#[inline]
+fn is_uniform_rgba8_scalar(data: &[u8], first: [u8; 4]) -> bool {
+    data.as_chunks::<4>().0.iter().all(|&px| px == first)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn is_uniform_rgba8_avx2(data: &[u8], first: [u8; 4]) -> bool {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let pat_u32 = u32::from_ne_bytes(first) as i32;
+    let vpat = _mm256_set1_epi32(pat_u32);
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let cmp = _mm256_cmpeq_epi8(v, vpat);
+        if _mm256_movemask_epi8(cmp) != -1 {
+            return false;
+        }
+        i += 32;
+    }
+    is_uniform_rgba8_scalar(&data[i..], first)
+}
+
+/// Compute FNV-1a 64-bit hash of a raw byte buffer for O(1) duplicate texture bucketing.
+#[no_mangle]
+pub unsafe extern "C" fn zl_hash_bytes(ptr: *const u8, byte_len: u32, out_hash_ptr: *mut u64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ptr.is_null() || out_hash_ptr.is_null() || byte_len == 0 {
+            return -1;
+        }
+        let len = byte_len as usize;
+        if !fits_slice::<u8>(len) {
+            return -1;
+        }
+        let data = slice::from_raw_parts(ptr, len);
+        *out_hash_ptr = fnv1a_hash(data);
+        0
+    }))
+    .unwrap_or(-3)
+}
+
+/// Compare two byte buffers of identical length using AVX2 SIMD.
+/// Returns: 1 = exact match, 0 = different, -1 = invalid, -3 = panic.
+#[no_mangle]
+pub unsafe extern "C" fn zl_bytes_equal_exact(a_ptr: *const u8, b_ptr: *const u8, byte_len: u32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if a_ptr.is_null() || b_ptr.is_null() || byte_len == 0 {
+            return -1;
+        }
+        let len = byte_len as usize;
+        if !fits_slice::<u8>(len) {
+            return -1;
+        }
+        let a = slice::from_raw_parts(a_ptr, len);
+        let b = slice::from_raw_parts(b_ptr, len);
+        i32::from(bytes_equal_exact(a, b))
+    }))
+    .unwrap_or(-3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +765,42 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn uniform_rgba8_avx2_and_scalar_exact() {
+        let mut buf = vec![0u8; 4096 * 4 + 12];
+        for px in buf.as_chunks_mut::<4>().0 {
+            *px = [12, 34, 56, 255];
+        }
+        let mut out = [0u8; 4];
+        assert_eq!(
+            unsafe { zl_is_uniform_rgba8(buf.as_ptr(), (buf.len() / 4) as u32, out.as_mut_ptr()) },
+            1
+        );
+        assert_eq!(out, [12, 34, 56, 255]);
+        assert!(is_uniform_rgba8_scalar(&buf, [12, 34, 56, 255]));
+
+        // Flip a single byte near the tail -> must detect non-uniform!
+        let last = buf.len() - 2;
+        buf[last] = 57;
+        assert_eq!(
+            unsafe { zl_is_uniform_rgba8(buf.as_ptr(), (buf.len() / 4) as u32, out.as_mut_ptr()) },
+            0
+        );
+        assert!(!is_uniform_rgba8_scalar(&buf, [12, 34, 56, 255]));
+    }
+
+    #[test]
+    fn hash_and_bytes_equal_ffi() {
+        let a = vec![77u8; 2048 + 7];
+        let mut b = a.clone();
+        let (mut ha, mut hb) = (0u64, 0u64);
+        assert_eq!(unsafe { zl_hash_bytes(a.as_ptr(), a.len() as u32, &mut ha) }, 0);
+        assert_eq!(unsafe { zl_hash_bytes(b.as_ptr(), b.len() as u32, &mut hb) }, 0);
+        assert_eq!(ha, hb);
+        assert_eq!(unsafe { zl_bytes_equal_exact(a.as_ptr(), b.as_ptr(), a.len() as u32) }, 1);
+        b[1999] = 78;
+        assert_eq!(unsafe { zl_bytes_equal_exact(a.as_ptr(), b.as_ptr(), a.len() as u32) }, 0);
     }
 }

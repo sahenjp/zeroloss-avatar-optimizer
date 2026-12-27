@@ -21,6 +21,8 @@ namespace ZeroLoss.Editor
         public int duplicateVertexTriangles;
         public int mergeableAdjacentSubmeshes;
         public int skinQualityTightenCandidates;
+        public int uniformTextureCandidates;
+        public int duplicateTextureCandidates;
         public bool usingRustNative;
     }
 
@@ -46,9 +48,10 @@ namespace ZeroLoss.Editor
                     var comps = ctx.AvatarRootObject.GetComponentsInChildren<ZeroLossOptimizer>(true);
                     if (comps == null || comps.Length == 0) return;
 
-                    bool doSplit = false, doRigid = false, doPrune = false, doMeshOpt = false, doAnimOpt = false;
+                    bool doTex = false, doSplit = false, doRigid = false, doPrune = false, doMeshOpt = false, doAnimOpt = false;
                     foreach (var c in comps)
                     {
+                        doTex |= c.optimizeTexturesLossless;
                         doSplit |= c.splitSparseBlendShapes;
                         doRigid |= c.convertRigidSkinnedMeshes;
                         doPrune |= c.pruneUnreachableColliders;
@@ -60,6 +63,9 @@ namespace ZeroLoss.Editor
                     {
                         var allAnimatedPaths = CollectAnimatedPaths(ctx.AvatarRootObject, visibilityAndMaterialsOnly: false);
                         var visMatAnimatedPaths = CollectAnimatedPaths(ctx.AvatarRootObject, visibilityAndMaterialsOnly: true);
+
+                        if (doTex)
+                            SafeRun("OptimizeTexturesLossless", () => OptimizeTexturesLossless(ctx.AvatarRootObject, visMatAnimatedPaths));
 
                         if (doRigid)
                             SafeRun("ConvertRigidSkinnedMeshes", () => ConvertRigidSkinnedMeshes(ctx.AvatarRootObject, allAnimatedPaths));
@@ -260,7 +266,318 @@ namespace ZeroLoss.Editor
                 }
             }
 
+            CountTextureCandidatesReadOnly(root, visAnim, out stats.uniformTextureCandidates, out stats.duplicateTextureCandidates);
             return stats;
+        }
+
+        private static bool IsHdrTextureFormat(TextureFormat fmt)
+        {
+            return fmt == TextureFormat.RGBAHalf
+                || fmt == TextureFormat.RGBAFloat
+                || fmt == TextureFormat.BC6H
+                || fmt == TextureFormat.RHalf
+                || fmt == TextureFormat.RGHalf
+                || fmt == TextureFormat.RFloat
+                || fmt == TextureFormat.RGFloat;
+        }
+
+        private static bool CanSafelyCollapseUniform(Texture2D tex)
+        {
+            if (tex == null || tex.width <= 4 && tex.height <= 4) return false;
+            if (IsHdrTextureFormat(tex.format)) return false;
+            string assetPath = AssetDatabase.GetAssetPath(tex);
+            if (!string.IsNullOrEmpty(assetPath))
+            {
+                var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
+                if (importer != null && importer.textureType != TextureImporterType.Default)
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Safely extract RGBA8 bytes from a Texture2D without mutating its importer.
+        /// Uses fast CPU path when readable, or GPU RenderTexture blit when graphics device is active.
+        /// </summary>
+        private static byte[] TryReadRgba8Bytes(Texture2D tex)
+        {
+            if (tex == null || tex.width <= 0 || tex.height <= 0 || IsHdrTextureFormat(tex.format))
+                return null;
+            if ((long)tex.width * tex.height > 16777216L) // Cap at 4096x4096 (64 MB buffer)
+                return null;
+
+            if (tex.isReadable)
+            {
+                try
+                {
+                    var px = tex.GetPixels32();
+                    var bytes = new byte[px.Length * 4];
+                    for (int i = 0; i < px.Length; i++)
+                    {
+                        int b = i * 4;
+                        bytes[b] = px[i].r;
+                        bytes[b + 1] = px[i].g;
+                        bytes[b + 2] = px[i].b;
+                        bytes[b + 3] = px[i].a;
+                    }
+                    return bytes;
+                }
+                catch { return null; }
+            }
+
+            // Headless -nographics cannot execute GPU Blit; safely skip non-readable textures there.
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                return null;
+
+            var rw = tex.isDataSRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear;
+            var rt = RenderTexture.GetTemporary(tex.width, tex.height, 0, RenderTextureFormat.ARGB32, rw);
+            var prev = RenderTexture.active;
+            Texture2D tmp = null;
+            try
+            {
+                Graphics.Blit(tex, rt);
+                RenderTexture.active = rt;
+                tmp = new Texture2D(tex.width, tex.height, TextureFormat.RGBA32, false, !tex.isDataSRGB);
+                tmp.ReadPixels(new Rect(0, 0, tex.width, tex.height), 0, 0, false);
+                var px = tmp.GetPixels32();
+                var bytes = new byte[px.Length * 4];
+                for (int i = 0; i < px.Length; i++)
+                {
+                    int b = i * 4;
+                    bytes[b] = px[i].r;
+                    bytes[b + 1] = px[i].g;
+                    bytes[b + 2] = px[i].b;
+                    bytes[b + 3] = px[i].a;
+                }
+                return bytes;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                RenderTexture.ReleaseTemporary(rt);
+                if (tmp != null) UnityEngine.Object.DestroyImmediate(tmp);
+            }
+        }
+
+        private struct TexDedupKey : IEquatable<TexDedupKey>
+        {
+            public int width, height;
+            public bool isSrgb, hasMipmaps;
+            public TextureWrapMode wrapU, wrapV;
+            public FilterMode filterMode;
+            public int anisoLevel;
+            public float mipBias;
+            public TextureFormat format;
+            public ulong hash;
+
+            public bool Equals(TexDedupKey o) =>
+                width == o.width && height == o.height && isSrgb == o.isSrgb && hasMipmaps == o.hasMipmaps
+                && wrapU == o.wrapU && wrapV == o.wrapV && filterMode == o.filterMode
+                && anisoLevel == o.anisoLevel && mipBias.Equals(o.mipBias) && format == o.format && hash == o.hash;
+
+            public override bool Equals(object obj) => obj is TexDedupKey k && Equals(k);
+            public override int GetHashCode() => HashCode.Combine(width, height, isSrgb, wrapU, filterMode, format, hash);
+        }
+
+        private static void CountTextureCandidatesReadOnly(
+            GameObject root, HashSet<string> visMatAnimatedPaths, out int uniformCount, out int dupCount)
+        {
+            uniformCount = 0;
+            dupCount = 0;
+            var seenTex = new HashSet<Texture2D>();
+            var buckets = new Dictionary<TexDedupKey, List<byte[]>>();
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
+                if (IsPathOrHierarchyAnimated(relPath, visMatAnimatedPaths)) continue;
+                var mats = r.sharedMaterials;
+                if (mats == null) continue;
+                foreach (var mat in mats)
+                {
+                    if (mat == null || mat.shader == null) continue;
+                    int propCount = ShaderUtil.GetPropertyCount(mat.shader);
+                    for (int p = 0; p < propCount; p++)
+                    {
+                        if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
+                        var tex = mat.GetTexture(ShaderUtil.GetPropertyName(mat.shader, p)) as Texture2D;
+                        if (tex == null || !seenTex.Add(tex)) continue;
+                        var bytes = TryReadRgba8Bytes(tex);
+                        if (bytes == null) continue;
+
+                        var solid = new byte[4];
+                        if (CanSafelyCollapseUniform(tex) && NativeBridge.IsUniformRgba8(bytes, tex.width * tex.height, solid))
+                        {
+                            uniformCount++;
+                            continue;
+                        }
+
+                        var key = new TexDedupKey
+                        {
+                            width = tex.width, height = tex.height, isSrgb = tex.isDataSRGB,
+                            hasMipmaps = tex.mipmapCount > 1, wrapU = tex.wrapModeU, wrapV = tex.wrapModeV,
+                            filterMode = tex.filterMode, anisoLevel = tex.anisoLevel, mipBias = tex.mipMapBias,
+                            format = tex.format, hash = NativeBridge.HashBytes(bytes)
+                        };
+                        if (buckets.TryGetValue(key, out var list))
+                        {
+                            bool matched = false;
+                            foreach (var prev in list)
+                                if (NativeBridge.BytesEqualExact(prev, bytes)) { matched = true; break; }
+                            if (matched) dupCount++;
+                            else list.Add(bytes);
+                        }
+                        else
+                        {
+                            buckets[key] = new List<byte[]> { bytes };
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Zero-UV-change Texture VRAM optimizer:
+        /// 1. Collapses 100% single-color Default Texture2D assets (>4x4) to 4x4 (0.0 pixel diff).
+        /// 2. Deduplicates 100% byte-identical Texture2D instances sharing identical sampler/sRGB/format settings
+        ///    to one canonical texture (preserves exact original BC7/DXT/ASTC bits).
+        /// Never mutates original Material or Texture2D assets on disk.
+        /// </summary>
+        internal static void OptimizeTexturesLossless(GameObject root, HashSet<string> visMatAnimatedPaths)
+        {
+            var texReplacement = new Dictionary<Texture2D, Texture2D>();
+            var analyzed = new HashSet<Texture2D>();
+            var buckets = new Dictionary<TexDedupKey, List<(Texture2D tex, byte[] bytes)>>();
+            var solidCache = new Dictionary<(uint rgba, bool isSrgb, TextureWrapMode wu, TextureWrapMode wv, FilterMode fm), Texture2D>();
+            var clonedMats = new Dictionary<Material, Material>();
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                try
+                {
+                    if (r == null) continue;
+                    string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
+                    if (IsPathOrHierarchyAnimated(relPath, visMatAnimatedPaths)) continue;
+                    var mats = r.sharedMaterials;
+                    if (mats == null || mats.Length == 0) continue;
+
+                    bool rendererMatChanged = false;
+                    var newMats = (Material[])mats.Clone();
+
+                    for (int mi = 0; mi < mats.Length; mi++)
+                    {
+                        var origMat = mats[mi];
+                        if (origMat == null || origMat.shader == null) continue;
+
+                        if (clonedMats.TryGetValue(origMat, out var existingClone))
+                        {
+                            newMats[mi] = existingClone;
+                            rendererMatChanged = true;
+                            continue;
+                        }
+
+                        var propSwaps = new List<(string prop, Texture2D rep)>();
+                        int propCount = ShaderUtil.GetPropertyCount(origMat.shader);
+                        for (int p = 0; p < propCount; p++)
+                        {
+                            if (ShaderUtil.GetPropertyType(origMat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
+                            string propName = ShaderUtil.GetPropertyName(origMat.shader, p);
+                            var tex = origMat.GetTexture(propName) as Texture2D;
+                            if (tex == null) continue;
+
+                            if (!analyzed.Contains(tex))
+                            {
+                                analyzed.Add(tex);
+                                var bytes = TryReadRgba8Bytes(tex);
+                                if (bytes != null)
+                                {
+                                    var solid = new byte[4];
+                                    if (CanSafelyCollapseUniform(tex)
+                                        && NativeBridge.IsUniformRgba8(bytes, tex.width * tex.height, solid))
+                                    {
+                                        uint packed = (uint)(solid[0] | (solid[1] << 8) | (solid[2] << 16) | (solid[3] << 24));
+                                        var skey = (packed, tex.isDataSRGB, tex.wrapModeU, tex.wrapModeV, tex.filterMode);
+                                        if (!solidCache.TryGetValue(skey, out var tiny))
+                                        {
+                                            tiny = new Texture2D(4, 4, TextureFormat.RGBA32, tex.mipmapCount > 1, !tex.isDataSRGB);
+                                            tiny.name = tex.name + "_4x4";
+                                            tiny.wrapModeU = tex.wrapModeU;
+                                            tiny.wrapModeV = tex.wrapModeV;
+                                            tiny.filterMode = tex.filterMode;
+                                            tiny.anisoLevel = tex.anisoLevel;
+                                            tiny.mipMapBias = tex.mipMapBias;
+                                            var c32 = new Color32(solid[0], solid[1], solid[2], solid[3]);
+                                            var fill = new Color32[16];
+                                            for (int k = 0; k < 16; k++) fill[k] = c32;
+                                            tiny.SetPixels32(fill);
+                                            tiny.Apply(tex.mipmapCount > 1, makeNoLongerReadable: true);
+                                            solidCache[skey] = tiny;
+                                        }
+                                        texReplacement[tex] = tiny;
+                                    }
+                                    else
+                                    {
+                                        var key = new TexDedupKey
+                                        {
+                                            width = tex.width, height = tex.height, isSrgb = tex.isDataSRGB,
+                                            hasMipmaps = tex.mipmapCount > 1, wrapU = tex.wrapModeU, wrapV = tex.wrapModeV,
+                                            filterMode = tex.filterMode, anisoLevel = tex.anisoLevel, mipBias = tex.mipMapBias,
+                                            format = tex.format, hash = NativeBridge.HashBytes(bytes)
+                                        };
+                                        if (buckets.TryGetValue(key, out var list))
+                                        {
+                                            Texture2D canonical = null;
+                                            foreach (var entry in list)
+                                            {
+                                                if (NativeBridge.BytesEqualExact(entry.bytes, bytes))
+                                                {
+                                                    canonical = entry.tex;
+                                                    break;
+                                                }
+                                            }
+                                            if (canonical != null) texReplacement[tex] = canonical;
+                                            else list.Add((tex, bytes));
+                                        }
+                                        else
+                                        {
+                                            buckets[key] = new List<(Texture2D, byte[])> { (tex, bytes) };
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (texReplacement.TryGetValue(tex, out var rep) && rep != tex)
+                                propSwaps.Add((propName, rep));
+                        }
+
+                        if (propSwaps.Count > 0)
+                        {
+                            // Never mutate original Material assets on disk; instantiate a build-only clone.
+                            var matClone = AssetDatabase.Contains(origMat) ? UnityEngine.Object.Instantiate(origMat) : origMat;
+                            foreach (var (propName, rep) in propSwaps)
+                                matClone.SetTexture(propName, rep);
+                            if (matClone != origMat)
+                            {
+                                clonedMats[origMat] = matClone;
+                                newMats[mi] = matClone;
+                                rendererMatChanged = true;
+                            }
+                        }
+                    }
+
+                    if (rendererMatChanged)
+                        r.sharedMaterials = newMats;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[ZeroLoss] Skipping lossless texture pass on '{r?.name}': {ex.Message}");
+                }
+            }
         }
 
         private static HashSet<string> CollectAnimatedPaths(GameObject root, bool visibilityAndMaterialsOnly)

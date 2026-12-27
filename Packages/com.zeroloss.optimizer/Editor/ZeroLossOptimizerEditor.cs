@@ -74,6 +74,7 @@ namespace ZeroLoss.Editor
                 EditorGUILayout.HelpBox(
                     $"【事前チェック結果（シーン・アセット未変更）】\n" +
                     $"・計算エンジン: {backend}\n" +
+                    $"・単色テクスチャ4x4極小化対象: {s.uniformTextureCandidates} 枚 / 完全一致重複テクスチャ統合: {s.duplicateTextureCandidates} 枚\n" +
                     $"・剛体メッシュ軽量化対象: {s.rigidMeshCandidates} 個（スキニング計算を省略）\n" +
                     $"・SkinQuality軽量化対象: {s.skinQualityTightenCandidates} 個（4ボーン→1〜2ボーン化）\n" +
                     $"・BlendShape分離対象: {s.blendShapeSplitCandidates} 個（静的 {s.staticVertsOutOfBlendShapes:N0} 頂点 / ランク非悪化時のみ実行）\n" +

@@ -8,6 +8,7 @@ Non-destructive [NDMF](https://github.com/bdunderscore/ndmf) avatar optimizer fo
 
 - **1-Click Setup**: Select an avatar in the Unity Hierarchy and run `Tools > ZeroLoss > 選択中のアバターを1クリック軽量化` (or right-click `GameObject > ZeroLoss > このアバターを1クリック軽量化`). Full `Ctrl+Z` undo support.
 - **Read-Only Preview**: Inspect candidate optimizations in the Inspector without modifying the scene or assets.
+- **Zero-UV-Change Texture VRAM Optimization**: Collapses 100% single-color `Default` textures (`>4x4`) to `4x4` with identical RGBA values and deduplicates 100% byte-identical `Texture2D` instances sharing identical sampler/sRGB/format settings across materials (AVX2 SIMD accelerated; skips HDR, Normal Maps, and material-animated renderers; never touches UVs or disk assets).
 - **Rigid SkinnedMesh Conversion**: Converts single-bone opaque `SkinnedMeshRenderer` accessories to `MeshRenderer` when safe (unit scale, active bone inside avatar, outside PhysBone chains, no animator/component references).
 - **Sparse BlendShape Splitting & Bone Compaction**: Separates static vertices out of BlendShape meshes and compacts per-SMR bone/bindpose arrays, while preserving `Float2` UVs, `localBounds`, initial BlendShape weights, and VRChat Performance Rank thresholds.
 - **GPU Mesh Optimization**: Removes duplicate-vertex triangles, merges adjacent identical opaque submeshes (`renderQueue < 2500`), reorders opaque triangle caches, and tightens `SkinQuality.Auto` to `Bone1` / `Bone2` where exact.

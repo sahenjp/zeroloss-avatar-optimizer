@@ -28,6 +28,27 @@ namespace ZeroLoss.Editor
             [Out] byte[] outKeepMask
         );
 
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int zl_is_uniform_rgba8(
+            byte[] rgba,
+            uint pixelCount,
+            [Out] byte[] outRgba4
+        );
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int zl_hash_bytes(
+            byte[] data,
+            uint byteLen,
+            out ulong outHash
+        );
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int zl_bytes_equal_exact(
+            byte[] a,
+            byte[] b,
+            uint byteLen
+        );
+
         internal static bool IsNativeAvailable()
         {
             if (_nativeAvailable.HasValue) return _nativeAvailable.Value;
@@ -38,9 +59,14 @@ namespace ZeroLoss.Editor
                 var pb = new float[4];
                 var col = new float[4];
                 var keep = new byte[1];
+                var px = new byte[4];
+                var outPx = new byte[4];
                 _nativeAvailable =
                     zl_classify_sparse_blendshapes(d, null, 1, 1, 1e-6f, m) == 0 &&
-                    zl_prune_unreachable_colliders(pb, col, null, 1, 0.0f, keep) == 0;
+                    zl_prune_unreachable_colliders(pb, col, null, 1, 0.0f, keep) == 0 &&
+                    zl_is_uniform_rgba8(px, 1, outPx) == 1 &&
+                    zl_hash_bytes(px, 4, out _) == 0 &&
+                    zl_bytes_equal_exact(px, outPx, 4) == 1;
             }
             catch (DllNotFoundException) { _nativeAvailable = false; }
             catch (EntryPointNotFoundException) { _nativeAvailable = false; }
@@ -161,6 +187,77 @@ namespace ZeroLoss.Editor
                 double d2 = dx * dx + dy * dy + dz * dz;
                 outKeepMask[i] = (byte)(!(d2 > reach * reach) ? 1 : 0);
             }
+            return true;
+        }
+
+        internal static bool IsUniformRgba8(byte[] rgba, int pixelCount, byte[] outRgba4)
+        {
+            if (rgba == null || outRgba4 == null || pixelCount <= 0 || outRgba4.Length < 4)
+                return false;
+            if (rgba.LongLength < (long)pixelCount * 4L)
+                return false;
+
+            if (IsNativeAvailable())
+            {
+                try
+                {
+                    return zl_is_uniform_rgba8(rgba, (uint)pixelCount, outRgba4) == 1;
+                }
+                catch (DllNotFoundException) { _nativeAvailable = false; }
+                catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+                catch (BadImageFormatException) { _nativeAvailable = false; }
+            }
+
+            byte r = rgba[0], g = rgba[1], b = rgba[2], a = rgba[3];
+            int byteLen = pixelCount * 4;
+            for (int i = 4; i < byteLen; i += 4)
+            {
+                if (rgba[i] != r || rgba[i + 1] != g || rgba[i + 2] != b || rgba[i + 3] != a)
+                    return false;
+            }
+            outRgba4[0] = r; outRgba4[1] = g; outRgba4[2] = b; outRgba4[3] = a;
+            return true;
+        }
+
+        internal static ulong HashBytes(byte[] data)
+        {
+            if (data == null || data.Length == 0) return 0UL;
+            if (IsNativeAvailable())
+            {
+                try
+                {
+                    if (zl_hash_bytes(data, (uint)data.Length, out ulong h) == 0)
+                        return h;
+                }
+                catch (DllNotFoundException) { _nativeAvailable = false; }
+                catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+                catch (BadImageFormatException) { _nativeAvailable = false; }
+            }
+            ulong hash = 0xcbf29ce484222325UL;
+            for (int i = 0; i < data.Length; i++)
+            {
+                hash ^= data[i];
+                hash *= 0x100000001b3UL;
+            }
+            return hash;
+        }
+
+        internal static bool BytesEqualExact(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            if (a.Length == 0) return true;
+            if (IsNativeAvailable())
+            {
+                try
+                {
+                    return zl_bytes_equal_exact(a, b, (uint)a.Length) == 1;
+                }
+                catch (DllNotFoundException) { _nativeAvailable = false; }
+                catch (EntryPointNotFoundException) { _nativeAvailable = false; }
+                catch (BadImageFormatException) { _nativeAvailable = false; }
+            }
+            for (int i = 0; i < a.Length; i++)
+                if (a[i] != b[i]) return false;
             return true;
         }
     }
