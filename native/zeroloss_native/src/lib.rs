@@ -871,6 +871,45 @@ mod texture_simd {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sparse_row_avx2(
+        row: &[Pixel],
+        mask: Option<&[u8]>,
+        bg: Pixel,
+        tol: u8,
+    ) -> Option<(usize, usize)> {
+        let background = _mm256_set1_epi32(i32::from_ne_bytes(bg));
+        let tolerance = _mm256_set1_epi8(tol as i8);
+        let (blocks, tail) = row.as_chunks::<8>();
+        let (mut left, mut right) = (row.len(), 0);
+        for (i, block) in blocks.iter().enumerate() {
+            let x = i * 8;
+            let p = _mm256_loadu_si256(block.as_ptr().cast());
+            let diff = _mm256_or_si256(
+                _mm256_subs_epu8(p, background),
+                _mm256_subs_epu8(background, p),
+            );
+            // A zero 32-bit lane means all four channels are within tolerance.
+            let excess = _mm256_subs_epu8(diff, tolerance);
+            let equal = _mm256_cmpeq_epi32(excess, _mm256_setzero_si256());
+            let mut active = !_mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u8;
+            if let Some(m) = mask {
+                let flags = _mm_loadl_epi64(m.as_ptr().add(x).cast());
+                active &= !_mm_movemask_epi8(_mm_cmpeq_epi8(flags, _mm_setzero_si128())) as u8;
+            }
+            if active != 0 {
+                left = left.min(x + active.trailing_zeros() as usize);
+                right = x + 7 - active.leading_zeros() as usize;
+            }
+        }
+        let x = blocks.len() * 8;
+        if let Some((a, b)) = super::sparse_row_scalar(tail, mask.map(|m| &m[x..]), bg, tol) {
+            left = left.min(x + a);
+            right = x + b;
+        }
+        (left < row.len()).then_some((left, right))
+    }
+
+    #[target_feature(enable = "avx2")]
     pub(super) unsafe fn is_single_channel_r_avx2(p: &[Pixel]) -> bool {
         let (blocks, tail) = p.as_chunks::<8>();
         let mask_r = _mm256_set1_epi32(255);
@@ -1013,6 +1052,447 @@ pub unsafe extern "C" fn zl_pack_rects_pot(
     }))
     .unwrap_or(-3)
 }
+
+fn bc3_opaque(block: &[u8; 16]) -> bool {
+    let a0 = block[0];
+    let a1 = block[1];
+    let indices = u64::from_le_bytes(block[..8].try_into().unwrap()) >> 16;
+    // With integer division, a blend reaches 255 only if both endpoints do.
+    if a0 > a1 {
+        return a0 == 255 && indices == 0;
+    }
+    if a1 < 255 {
+        return indices == (1 << 48) - 1;
+    }
+    (0..16).all(|i| match (indices >> (3 * i)) & 7 {
+        1 | 7 => true,
+        6 => false,
+        _ => a0 == 255,
+    })
+}
+
+/// Transcodes opaque BC3 blocks. Discard any output prefix on rejection.
+#[no_mangle]
+pub unsafe extern "C" fn zl_transcode_bc3_to_bc1_exact(
+    src_bc3: *const u8,
+    block_count: u32,
+    dst_bc1: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let n = block_count as usize;
+        if src_bc3.is_null() || dst_bc1.is_null() || n == 0 || !fits_slice::<[u8; 16]>(n) {
+            return -1;
+        }
+        for i in 0..n {
+            // Read the entire block before writing so in-place compaction is safe.
+            let block = src_bc3.cast::<[u8; 16]>().add(i).read();
+            if !bc3_opaque(&block) {
+                return 0;
+            }
+            let c0 = u16::from_le_bytes([block[8], block[9]]);
+            let c1 = u16::from_le_bytes([block[10], block[11]]);
+            let mut color: [u8; 8] = block[8..].try_into().unwrap();
+            if c0 < c1 {
+                color[..2].copy_from_slice(&c1.to_le_bytes());
+                color[2..4].copy_from_slice(&c0.to_le_bytes());
+                let idx = u32::from_le_bytes(block[12..].try_into().unwrap());
+                color[4..].copy_from_slice(&(idx ^ 0x5555_5555).to_le_bytes());
+            } else if c0 == c1 {
+                // BC1 index 3 is transparent for equal endpoints.
+                color[4..].fill(0);
+            }
+            dst_bc1.cast::<[u8; 8]>().add(i).write(color);
+        }
+        1
+    }))
+    .unwrap_or(-3)
+}
+
+fn pixel_count(w: u32, h: u32) -> Option<usize> {
+    let n = (w as usize).checked_mul(h as usize)?;
+    (n != 0 && fits_slice::<Pixel>(n)).then_some(n)
+}
+
+static SRGB_TO_LINEAR: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let x = i as f64 / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+fn linear_to_srgb(x: f64) -> u8 {
+    let v = if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (v * 255.0).round() as u8
+}
+
+fn mip_axis(pos: usize, hi: u32, lo: u32, repeat: bool) -> (usize, usize, f64) {
+    let u = (pos as f64 + 0.5) / f64::from(hi) * f64::from(lo) - 0.5;
+    let i = u.floor() as i64;
+    let size = i64::from(lo);
+    let address = |j: i64| {
+        if repeat {
+            j.rem_euclid(size) as usize
+        } else {
+            j.clamp(0, size - 1) as usize
+        }
+    };
+    (address(i), address(i + 1), u - i as f64)
+}
+
+/// Checks bilinear reconstruction and reports the worst reachable byte error.
+#[no_mangle]
+pub unsafe extern "C" fn zl_verify_mip_drop_rgba8(
+    mip_hi_rgba8: *const u8,
+    wm: u32,
+    hm: u32,
+    mip_lo_rgba8: *const u8,
+    wk: u32,
+    hk: u32,
+    reachable_mask: *const u8,
+    is_srgb: u32,
+    wrap_u: u32,
+    wrap_v: u32,
+    max_tol: u32,
+    out_max_err: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(n), Some(k)) = (pixel_count(wm, hm), pixel_count(wk, hk)) else {
+            return -1;
+        };
+        if mip_hi_rgba8.is_null() || mip_lo_rgba8.is_null() || wm < wk || hm < hk {
+            return -1;
+        }
+        let hi = slice::from_raw_parts(mip_hi_rgba8.cast::<Pixel>(), n);
+        let lo = slice::from_raw_parts(mip_lo_rgba8.cast::<Pixel>(), k);
+        let mask = (!reachable_mask.is_null()).then(|| slice::from_raw_parts(reachable_mask, n));
+        let lut = (is_srgb != 0).then(|| &*SRGB_TO_LINEAR);
+        let mut max_err = 0;
+        let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        for (y, row) in hi.chunks_exact(wm as usize).enumerate() {
+            let (y0, y1, fy) = mip_axis(y, hm, hk, wrap_v != 0);
+            let top = &lo[y0 * wk as usize..];
+            let bottom = &lo[y1 * wk as usize..];
+            for (x, pixel) in row.iter().enumerate() {
+                if mask.is_some_and(|m| m[y * wm as usize + x] == 0) {
+                    continue;
+                }
+                let (x0, x1, fx) = mip_axis(x, wm, wk, wrap_u != 0);
+                for (c, &actual) in pixel.iter().enumerate() {
+                    let rgb = lut.filter(|_| c != 3);
+                    let decode = |v: u8| rgb.map_or(v as f64, |table| table[v as usize]);
+                    let horizontal = |r: &[Pixel]| lerp(decode(r[x0][c]), decode(r[x1][c]), fx);
+                    let val = lerp(horizontal(top), horizontal(bottom), fy);
+                    let pred = if rgb.is_some() {
+                        linear_to_srgb(val)
+                    } else {
+                        val.round() as u8
+                    };
+                    max_err = max_err.max(u32::from(actual.abs_diff(pred)));
+                }
+            }
+        }
+        if !out_max_err.is_null() {
+            out_max_err.write(max_err);
+        }
+        i32::from(max_err <= max_tol)
+    }))
+    .unwrap_or(-3)
+}
+
+fn sparse_row_scalar(
+    row: &[Pixel],
+    mask: Option<&[u8]>,
+    bg: Pixel,
+    tol: u8,
+) -> Option<(usize, usize)> {
+    let mut active = row.iter().enumerate().filter_map(|(x, p)| {
+        (mask.is_none_or(|m| m[x] != 0) && (0..4).any(|c| p[c].abs_diff(bg[c]) > tol)).then_some(x)
+    });
+    let first = active.next()?;
+    Some((first, active.next_back().unwrap_or(first)))
+}
+
+/// Finds inclusive bounds of reachable pixels outside the background tolerance.
+#[no_mangle]
+pub unsafe extern "C" fn zl_find_reachable_sparse_bbox_rgba8(
+    rgba8: *const u8,
+    w: u32,
+    h: u32,
+    reachable_mask: *const u8,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+    bg_a: u8,
+    tol: u32,
+    out_bbox: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(n) = pixel_count(w, h) else {
+            return -1;
+        };
+        if rgba8.is_null() || out_bbox.is_null() {
+            return -1;
+        }
+        if tol >= 255 {
+            return 0;
+        }
+        let pixels = slice::from_raw_parts(rgba8.cast::<Pixel>(), n);
+        let mask = (!reachable_mask.is_null()).then(|| slice::from_raw_parts(reachable_mask, n));
+        let bg = [bg_r, bg_g, bg_b, bg_a];
+        let width = w as usize;
+        let mut bounds = [w, h, 0, 0];
+        for (y, row) in pixels.chunks_exact(width).enumerate() {
+            let m = mask.map(|m| &m[y * width..(y + 1) * width]);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let span = if is_x86_feature_detected!("avx2") {
+                texture_simd::sparse_row_avx2(row, m, bg, tol as u8)
+            } else {
+                sparse_row_scalar(row, m, bg, tol as u8)
+            };
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let span = sparse_row_scalar(row, m, bg, tol as u8);
+            if let Some((left, right)) = span {
+                bounds[0] = bounds[0].min(left as u32);
+                bounds[1] = bounds[1].min(y as u32);
+                bounds[2] = bounds[2].max(right as u32);
+                bounds[3] = y as u32;
+            }
+        }
+        if bounds[0] == w {
+            return 0;
+        }
+        out_bbox.cast::<[u32; 4]>().write(bounds);
+        1
+    }))
+    .unwrap_or(-3)
+}
+
+#[derive(PartialEq, Eq)]
+struct TileMask {
+    w: usize,
+    h: usize,
+    count: usize,
+    words: Vec<(usize, usize, u64)>,
+}
+
+impl TileMask {
+    fn new(w: usize, h: usize, tiles: &[u8]) -> Self {
+        let mut words = Vec::new();
+        let mut count = 0;
+        for (y, row) in tiles.chunks_exact(w).enumerate() {
+            for (x, chunk) in row.chunks(64).enumerate() {
+                let mut bits = 0u64;
+                for (bit, &v) in chunk.iter().enumerate() {
+                    bits |= u64::from(v != 0) << bit;
+                }
+                if bits != 0 {
+                    count += bits.count_ones() as usize;
+                    words.push((y, x, bits));
+                }
+            }
+        }
+        Self { w, h, count, words }
+    }
+
+    fn shifted(
+        &self,
+        x: usize,
+        y: usize,
+        stride: usize,
+    ) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        let base = y * stride + x / 64;
+        let shift = x % 64;
+        self.words.iter().map(move |&(row, word, bits)| {
+            let spill = if shift == 0 { 0 } else { bits >> (64 - shift) };
+            (base + row * stride + word, bits << shift, spill)
+        })
+    }
+}
+
+fn pack_tiles(
+    masks: &[(usize, TileMask)],
+    width: usize,
+    height: usize,
+    align: usize,
+) -> Option<Vec<[u32; 2]>> {
+    // Each solid mask covers a rectangle on the alignment grid. Every such
+    // rectangle contains a distinct point spaced by the minimum extents so far.
+    let (cols, rows) = (width.div_ceil(align), height.div_ceil(align));
+    let (mut min_cols, mut min_rows) = (cols, rows);
+    let mut solids = 0;
+    for (_, mask) in masks {
+        if mask.count == mask.w * mask.h {
+            solids += 1;
+            min_cols = min_cols.min(mask.w.div_ceil(align));
+            min_rows = min_rows.min(mask.h.div_ceil(align));
+            if solids > (cols / min_cols) * (rows / min_rows) {
+                return None;
+            }
+        }
+    }
+
+    // One guard word per row keeps shifts at the right edge in bounds.
+    const MAX_SEARCH_STEPS: usize = 200_000;
+    let stride = width.div_ceil(64) + 1;
+    let mut rows = vec![0u64; stride * height];
+    let mut positions = vec![[0u32; 2]; masks.len()];
+    let mut next = vec![0usize; masks.len()];
+    let mut depth = 0;
+    let mut steps = 0usize;
+    while depth < masks.len() {
+        let (id, mask) = &masks[depth];
+        let nx = (width - mask.w) / align + 1;
+        let ny = (height - mask.h) / align + 1;
+        let mut placed = false;
+        while next[depth] < nx * ny {
+            steps += 1;
+            if steps > MAX_SEARCH_STEPS {
+                return None;
+            }
+            let p = next[depth];
+            next[depth] += 1;
+            let (x, y) = (p % nx * align, p / nx * align);
+            if mask
+                .shifted(x, y, stride)
+                .any(|(i, a, b)| rows[i] & a != 0 || rows[i + 1] & b != 0)
+            {
+                continue;
+            }
+            for (i, a, b) in mask.shifted(x, y, stride) {
+                rows[i] |= a;
+                rows[i + 1] |= b;
+            }
+            positions[*id] = [x as u32, y as u32];
+            depth += 1;
+            if depth < masks.len() {
+                // Identical nonempty masks can always be ordered by origin.
+                next[depth] = if mask.count != 0 && *mask == masks[depth].1 {
+                    p + 1
+                } else {
+                    0
+                };
+            }
+            placed = true;
+            break;
+        }
+        if !placed {
+            depth = depth.checked_sub(1)?;
+            let (id, prev) = &masks[depth];
+            let [x, y] = positions[*id];
+            for (i, a, b) in prev.shifted(x as usize, y as usize, stride) {
+                rows[i] &= !a;
+                rows[i + 1] &= !b;
+            }
+        }
+    }
+    Some(positions)
+}
+
+/// Packs translated tile masks into a minimum-area, strictly smaller POT canvas.
+///
+/// Each byte offset must address a readable mask of the declared tile area.
+#[no_mangle]
+pub unsafe extern "C" fn zl_pack_tile_masks_pot(
+    mask_dims: *const u32,
+    mask_offsets: *const u32,
+    tile_masks: *const u8,
+    n: u32,
+    tile_px: u32,
+    orig_w: u32,
+    orig_h: u32,
+    align_tiles: u32,
+    out_xy_tiles: *mut u32,
+    out_canvas_px: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let n = n as usize;
+        if mask_dims.is_null()
+            || mask_offsets.is_null()
+            || tile_masks.is_null()
+            || out_xy_tiles.is_null()
+            || out_canvas_px.is_null()
+            || n == 0
+            || tile_px == 0
+            || orig_w == 0
+            || orig_h == 0
+            || !fits_slice::<[u32; 2]>(n)
+        {
+            return -1;
+        }
+        let dims = slice::from_raw_parts(mask_dims.cast::<[u32; 2]>(), n);
+        let offsets = slice::from_raw_parts(mask_offsets, n);
+        let (mut min_w, mut min_h) = (0, 0);
+        for (&[w, h], &offset) in dims.iter().zip(offsets) {
+            let end = u64::from(offset) + u64::from(w) * u64::from(h);
+            if w == 0 || h == 0 || end > isize::MAX as u64 {
+                return -1;
+            }
+            min_w = min_w.max(w);
+            min_h = min_h.max(h);
+        }
+
+        let orig_area = u64::from(orig_w) * u64::from(orig_h);
+        let mut candidates = Vec::new();
+        for i in 6..=13 {
+            for j in 6..=13 {
+                let (w, h) = (1u32 << i, 1u32 << j);
+                if w % tile_px == 0
+                    && h % tile_px == 0
+                    && w / tile_px >= min_w
+                    && h / tile_px >= min_h
+                    && u64::from(w * h) < orig_area
+                {
+                    candidates.push((w, h));
+                }
+            }
+        }
+        candidates.sort_unstable_by_key(|&(w, h)| (w * h, w.abs_diff(h), w));
+        let Some(capacity) = candidates
+            .iter()
+            .map(|&(w, h)| (w / tile_px) * (h / tile_px))
+            .max()
+        else {
+            return 1;
+        };
+
+        let mut masks = Vec::new();
+        let mut occupied = 0;
+        for (id, (&[w, h], &offset)) in dims.iter().zip(offsets).enumerate() {
+            let tiles = slice::from_raw_parts(tile_masks.add(offset as usize), (w * h) as usize);
+            let mask = TileMask::new(w as usize, h as usize, tiles);
+            occupied += mask.count;
+            if occupied > capacity as usize {
+                return 1;
+            }
+            masks.push((id, mask));
+        }
+        masks.sort_by_key(|(_, m)| std::cmp::Reverse((m.count, m.h, m.w)));
+        for (w, h) in candidates {
+            let (tw, th) = ((w / tile_px) as usize, (h / tile_px) as usize);
+            if occupied > tw * th {
+                continue;
+            }
+            if let Some(xy) = pack_tiles(&masks, tw, th, align_tiles.max(1) as usize) {
+                std::ptr::copy_nonoverlapping(xy.as_ptr(), out_xy_tiles.cast(), n);
+                out_canvas_px.cast::<[u32; 2]>().write([w, h]);
+                return 0;
+            }
+        }
+        1
+    }))
+    .unwrap_or(-3)
+}
+
+#[cfg(test)]
+mod kernel_tests;
 
 #[cfg(test)]
 mod tests {

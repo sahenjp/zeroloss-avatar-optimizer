@@ -5,6 +5,7 @@ using UnityEditor;
 using UnityEngine;
 using UnityEngine.Animations;
 using UnityEngine.Profiling;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using VRC.Dynamics;
 using VRC.SDK3.Avatars.Components;
@@ -55,13 +56,14 @@ namespace ZeroLoss.Editor
                     var comps = ctx.AvatarRootObject.GetComponentsInChildren<ZeroLossOptimizer>(true);
                     if (comps == null || comps.Length == 0) return;
 
-                    bool doStripTex = false, doTex = false, doCrop = false;
+                    bool doStripTex = false, doTex = false, doCompress = false, doCrop = false;
                     bool doBoneCompact = false, doSplit = false, doRigid = false, doMeshOpt = false, doReleaseRw = false;
                     bool doPrune = false, doDeadCon = false, doAnimOpt = false;
                     foreach (var c in comps)
                     {
                         doStripTex |= c.stripUnusedMaterialTextures;
                         doTex |= c.optimizeTexturesLossless;
+                        doCompress |= c.compressUncompressedTextures;
                         doCrop |= c.cropUnusedTextureUvRegions;
                         doBoneCompact |= c.compactUnusedBones;
                         doSplit |= c.splitSparseBlendShapes;
@@ -87,15 +89,25 @@ namespace ZeroLoss.Editor
                         {
                             SafeRun("OptimizeTexturesLossless", () => OptimizeTexturesLossless(ctx.AvatarRootObject, matSwapAnimatedPaths));
                             SafeRun("DownscaleLosslessHalfResTextures", () => DownscaleLosslessHalfResTextures(ctx.AvatarRootObject, matSwapAnimatedPaths));
-                            SafeRun("CompressUncompressedTextures", () => CompressUncompressedTextures(ctx.AvatarRootObject, matSwapAnimatedPaths));
-                            SafeRun("DeduplicateIdenticalMaterials", () => DeduplicateIdenticalMaterials(ctx.AvatarRootObject, visMatAnimatedPaths));
                         }
+
+                        if (doCompress)
+                            SafeRun("CompressUncompressedTextures", () => CompressUncompressedTextures(ctx.AvatarRootObject, matSwapAnimatedPaths));
+
+                        if (doTex)
+                            SafeRun("DeduplicateIdenticalMaterials", () => DeduplicateIdenticalMaterials(ctx.AvatarRootObject, visMatAnimatedPaths));
 
                         if (doCrop)
                         {
                             SafeRun("RepackUnusedUvIslandsLossless", () => RepackUnusedUvIslandsLossless(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatPropsByPath));
                             SafeRun("CropUnusedTextureUvRegions", () => CropUnusedTextureUvRegions(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatPropsByPath));
                             SafeRun("CropSparseBorderClampTextures", () => CropSparseBorderClampTextures(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatPropsByPath));
+                        }
+
+                        if (doTex)
+                        {
+                            SafeRun("PruneRedundantTopMips", () => PruneRedundantTopMips(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatPropsByPath));
+                            SafeRun("TranscodeOpaqueBc3ToBc1", () => TranscodeOpaqueBc3ToBc1(ctx.AvatarRootObject, matSwapAnimatedPaths));
                         }
 
                         if (doRigid)
@@ -124,6 +136,7 @@ namespace ZeroLoss.Editor
                     }
                     finally
                     {
+                        ReleasePendingCpuCopies();
                         foreach (var c in comps)
                         {
                             if (c != null) UnityEngine.Object.DestroyImmediate(c);
@@ -142,6 +155,18 @@ namespace ZeroLoss.Editor
             {
                 Debug.LogWarning($"[ZeroLoss] Pass '{passName}' skipped due to unexpected error (avatar upload is unaffected): {ex.Message}");
             }
+        }
+
+        private static bool AllMaterialsOpaqueBackfaceCulled(Material[] mats)
+        {
+            if (!AllMaterialsOpaqueAndValid(mats)) return false;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                // Double-sided/front-culled shells rely on triangle order for ZTest LEqual ties.
+                if (mats[i].HasProperty("_Cull") && Mathf.RoundToInt(mats[i].GetFloat("_Cull")) != 2)
+                    return false;
+            }
+            return true;
         }
 
         private static bool AllMaterialsOpaqueAndValid(Material[] mats)
@@ -1816,8 +1841,9 @@ namespace ZeroLoss.Editor
                     bool matAnimated = IsPathOrHierarchyAnimated(relPath, visMatAnimatedPaths);
                     var mats = r.sharedMaterials;
                     bool canMergeMats = !matAnimated && mats != null && mats.Length == mesh.subMeshCount;
-                    // Never reorder triangles on transparent/null/material-animated renderers (preserves alpha draw order).
-                    bool canReorderTriangles = !matAnimated && AllMaterialsOpaqueAndValid(mats);
+                    // Never reorder triangles on transparent, material-animated, or Cull Off/Front renderers
+                    // (reordering flips ZTest LEqual tie-breaking on double-sided cloth/crystal shells).
+                    bool canReorderTriangles = !matAnimated && AllMaterialsOpaqueBackfaceCulled(mats);
 
                     var mergedTris = new List<List<int>>();
                     var mergedMats = new List<Material>();
@@ -2177,7 +2203,10 @@ namespace ZeroLoss.Editor
             {
                 return false;
             }
-            if (KnownMaterialFeatureGateMap.TryGetValue(propName, out string gate))
+            // lilToonMulti hardcodes `#define _Use* true` and branches on shader keywords, ignoring _Use* floats.
+            bool isLilMulti = mat.shader != null && mat.HasProperty("_lilToonVersion")
+                && mat.shader.name.IndexOf("Multi", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!isLilMulti && KnownMaterialFeatureGateMap.TryGetValue(propName, out string gate))
             {
                 bool gateAnim = matSpecificAnimProps != null && matSpecificAnimProps.Contains(gate);
                 if (mat.HasProperty(gate) && !gateAnim && mat.GetFloat(gate) == 0f)
@@ -2369,17 +2398,82 @@ namespace ZeroLoss.Editor
 
         private static bool IsNonUv0UtilityTextureProp(string propName)
         {
-            // Note: _MatCapTex / _MatCap2ndTex are view-space MatCaps (non-UV0), whereas
-            // _MatCapBlendMask / _MatCap2ndBlendMask / _MatCapBumpMap ARE UV0 masks and must stay aligned!
-            return propName == "_MatCapTex"
-                || propName == "_MatCap2ndTex"
-                || propName.IndexOf("Cube", StringComparison.OrdinalIgnoreCase) >= 0
+            switch (propName)
+            {
+                // View-space MatCaps; their blend masks and bump maps are UV0 textures and must stay aligned.
+                case "_MatCapTex":
+                case "_MatCap2ndTex":
+                // Indexed by color, time, screen position or glitter cell.
+                case "_MainGradationTex":
+                case "_EmissionGradTex":
+                case "_Emission2ndGradTex":
+                case "_DitherTex":
+                case "_GlitterShapeTex":
+                case "_NoiseTex":
+                    return true;
+            }
+            return propName.IndexOf("Cube", StringComparison.OrdinalIgnoreCase) >= 0
                 || propName.IndexOf("AudioLink", StringComparison.OrdinalIgnoreCase) >= 0
                 || propName.IndexOf("Cookie", StringComparison.OrdinalIgnoreCase) >= 0
-                || propName.IndexOf("LUT", StringComparison.OrdinalIgnoreCase) >= 0
-                || propName.IndexOf("Reflection", StringComparison.OrdinalIgnoreCase) >= 0
-                || propName == "_NoiseTex"
-                || propName == "_FurNoiseMask";
+                || propName.IndexOf("LUT", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>Detects features that read raw UV0 or parameters in UV units.</summary>
+        private static bool BlocksUv0Rewrite(Material mat, Dictionary<Material, HashSet<string>> matAnimProps)
+        {
+            if (IsAnimatedOrNonZero(mat, "_UseParallax", matAnimProps)
+                || IsAnimatedOrNonZero(mat, "_ShiftBackfaceUV", matAnimProps))
+                return true;
+
+            if (IsAnimatedOrNonZero(mat, "_UseAudioLink", matAnimProps))
+            {
+                // Mode 2 rotates raw uv0, modes 3 and 4 read _AudioLinkMask, and the vertex pass mirrors them.
+                float mode = GetFloatOr0(mat, "_AudioLinkUVMode"), vertexMode = GetFloatOr0(mat, "_AudioLinkVertexUVMode");
+                if ((mode > 1.5f && mode < 4.5f) || vertexMode > 1.5f
+                    || IsPropAnimatedOnMaterial(mat, "_AudioLinkUVMode", matAnimProps)
+                    || IsPropAnimatedOnMaterial(mat, "_AudioLinkVertexUVMode", matAnimProps))
+                    return true;
+            }
+
+            // lilGlitter hashes sparkle cells from raw uv0 when _GlitterUVMode is 0, and from uv1 otherwise.
+            bool glitter = GetFloatOr0(mat, "_UseGlitter") > 0.5f || IsPropAnimatedOnMaterial(mat, "_UseGlitter", matAnimProps);
+            if (glitter && (GetFloatOr0(mat, "_GlitterUVMode") < 0.5f || IsPropAnimatedOnMaterial(mat, "_GlitterUVMode", matAnimProps)))
+                return true;
+            if (GetFloatOr0(mat, "_IDMaskCompile") > 0.5f && GetFloatOr0(mat, "_IDMaskFrom") < 0.5f)
+                return true;
+
+            foreach (string dissolve in new[] { "_DissolveParams", "_Main2ndDissolveParams", "_Main3rdDissolveParams" })
+            {
+                // Dissolve mode 2 measures distance in raw uv0.
+                if (mat.HasProperty(dissolve)
+                    && (Mathf.RoundToInt(mat.GetVector(dissolve).x) == 2 || IsPropAnimatedOnMaterial(mat, dissolve, matAnimProps)))
+                    return true;
+            }
+
+            int pc = ShaderUtil.GetPropertyCount(mat.shader);
+            for (int p = 0; p < pc; p++)
+            {
+                var type = ShaderUtil.GetPropertyType(mat.shader, p);
+                if (type != ShaderUtil.ShaderPropertyType.Float && type != ShaderUtil.ShaderPropertyType.Range
+                    && type != ShaderUtil.ShaderPropertyType.Int)
+                    continue;
+                string pn = ShaderUtil.GetPropertyName(mat.shader, p);
+                float value = type == ShaderUtil.ShaderPropertyType.Int ? mat.GetInteger(pn) : mat.GetFloat(pn);
+                bool animated = IsPropAnimatedOnMaterial(mat, pn, matAnimProps);
+
+                // AudioLink modes default to 1 and are handled above.
+                if (pn.IndexOf("UVMode", StringComparison.Ordinal) >= 0 && pn != "_GlitterUVMode"
+                    && !pn.StartsWith("_AudioLink", StringComparison.Ordinal) && (value != 0f || animated))
+                    return true;
+
+                // Mask LOD is a minimum derivative in UV units, so rescaled UVs would select another mip.
+                if (pn.EndsWith("MaskLOD", StringComparison.Ordinal) && (value > 0.0001f || animated))
+                {
+                    string maskProp = pn.Substring(0, pn.Length - 3);
+                    if (!mat.HasProperty(maskProp) || mat.GetTexture(maskProp) != null) return true;
+                }
+            }
+            return false;
         }
 
         private static TextureFormat NormalizeCompressTargetFormat(TextureFormat fmt)
@@ -2550,17 +2644,15 @@ namespace ZeroLoss.Editor
                 || sn == "VRChat/Mobile/Standard Lite";
         }
 
-        private static bool IsProvenSingleChannelRProp(string propName)
+        private static bool IsProvenSingleChannelRProp(Material mat, string propName)
         {
-            return propName == "_AlphaMask"
-                || propName == "_SmoothnessTex"
-                || propName == "_RimShadeMask"
-                || propName == "_ShadowBorderMask"
-                || propName == "_ShadowBlurMask"
-                || propName == "_ShadowStrengthMask";
+            // lilToon reads only .r here in every pass; _Shadow*Mask also use .g, .b and .a.
+            return IsLilToon(mat)
+                && (propName == "_AlphaMask" || propName == "_SmoothnessTex" || propName == "_RimShadeMask");
         }
 
         /// <summary>
+        /// Opt-in and lossy: re-encodes textures, so strict builds never run it.
         /// Compresses forgotten uncompressed ARGB32/RGBA32/RGB24 textures (>64x64) to native
         /// hardware block compression (BC4/BC7 on Desktop, ASTC_6x6 on Android/iOS).
         /// Skips textures shared with material-animated renderers so net VRAM never increases.
@@ -2568,7 +2660,7 @@ namespace ZeroLoss.Editor
         /// </summary>
         internal static void CompressUncompressedTextures(GameObject root, HashSet<string> matSwapAnimatedPaths)
         {
-            var texPropsUsed = new Dictionary<Texture2D, HashSet<string>>();
+            var texUsed = new Dictionary<Texture2D, bool>();
             var blockedTextures = new HashSet<Texture2D>();
             var eligibleRenderers = new List<Renderer>();
 
@@ -2594,14 +2686,13 @@ namespace ZeroLoss.Editor
                             blockedTextures.Add(t);
                             continue;
                         }
-                        if (!texPropsUsed.TryGetValue(t, out var set)) { set = new HashSet<string>(); texPropsUsed[t] = set; }
-                        set.Add(pn);
+                        texUsed[t] = (!texUsed.TryGetValue(t, out bool allR) || allR) && IsProvenSingleChannelRProp(mat, pn);
                     }
                 }
             }
 
             var replacement = new Dictionary<Texture2D, Texture2D>();
-            foreach (var kv in texPropsUsed)
+            foreach (var kv in texUsed)
             {
                 var t = kv.Key;
                 if (t == null || blockedTextures.Contains(t) || (t.width <= 64 && t.height <= 64)) continue;
@@ -2613,14 +2704,7 @@ namespace ZeroLoss.Editor
                 var bytes = TryReadRgba8Bytes(t);
                 if (bytes == null) continue;
 
-                bool allProvenR = kv.Value.Count > 0 && !t.isDataSRGB;
-                if (allProvenR)
-                {
-                    foreach (var pn in kv.Value)
-                        if (!IsProvenSingleChannelRProp(pn)) { allProvenR = false; break; }
-                    if (allProvenR)
-                        allProvenR = NativeBridge.IsSingleChannelRRgba8(bytes, t.width * t.height);
-                }
+                bool allProvenR = kv.Value && !t.isDataSRGB && NativeBridge.IsSingleChannelRRgba8(bytes, t.width * t.height);
 
                 var dstFmt = ChooseHardwareCompressedFormat(t, allProvenR);
                 if (dstFmt == t.format) continue;
@@ -2689,46 +2773,834 @@ namespace ZeroLoss.Editor
             }
         }
 
-        private static void DilateUnfilledGutter(Color32[] pixels, bool[] filled, int w, int h, int iterations)
+        // Generated textures stay readable until the last pass so later passes can reuse exact raw blocks.
+        private static readonly List<Texture2D> PendingCpuRelease = new List<Texture2D>();
+
+        private static void ReleasePendingCpuCopies()
         {
-            var nextPixels = new Color32[pixels.Length];
-            var nextFilled = new bool[filled.Length];
-            for (int iter = 0; iter < iterations; iter++)
+            foreach (var t in PendingCpuRelease)
+                if (t != null && t.isReadable) t.Apply(false, makeNoLongerReadable: true);
+            PendingCpuRelease.Clear();
+        }
+
+        private static bool TryGetBlockLayout(TextureFormat fmt, out BlockLayout layout)
+        {
+            switch (NormalizeCompressTargetFormat(fmt))
             {
-                Array.Copy(pixels, nextPixels, pixels.Length);
-                Array.Copy(filled, nextFilled, filled.Length);
-                bool any = false;
-                for (int y = 0; y < h; y++)
-                {
-                    int row = y * w;
-                    for (int x = 0; x < w; x++)
-                    {
-                        int i = row + x;
-                        if (filled[i]) continue;
-                        int r = 0, g = 0, b = 0, a = 0, cnt = 0;
-                        if (x > 0 && filled[i - 1]) { var c = pixels[i - 1]; r += c.r; g += c.g; b += c.b; a += c.a; cnt++; }
-                        if (x + 1 < w && filled[i + 1]) { var c = pixels[i + 1]; r += c.r; g += c.g; b += c.b; a += c.a; cnt++; }
-                        if (y > 0 && filled[i - w]) { var c = pixels[i - w]; r += c.r; g += c.g; b += c.b; a += c.a; cnt++; }
-                        if (y + 1 < h && filled[i + w]) { var c = pixels[i + w]; r += c.r; g += c.g; b += c.b; a += c.a; cnt++; }
-                        if (cnt > 0)
-                        {
-                            nextPixels[i] = new Color32((byte)(r / cnt), (byte)(g / cnt), (byte)(b / cnt), (byte)(a / cnt));
-                            nextFilled[i] = true;
-                            any = true;
-                        }
-                    }
-                }
-                Array.Copy(nextPixels, pixels, pixels.Length);
-                Array.Copy(nextFilled, filled, filled.Length);
-                if (!any) break;
+                case TextureFormat.DXT1:
+                case TextureFormat.BC4: layout = new BlockLayout(4, 4, 8); return true;
+                case TextureFormat.DXT5:
+                case TextureFormat.BC5:
+                case TextureFormat.BC7:
+                case TextureFormat.ASTC_4x4: layout = new BlockLayout(4, 4, 16); return true;
+                case TextureFormat.ASTC_5x5: layout = new BlockLayout(5, 5, 16); return true;
+                case TextureFormat.ASTC_6x6: layout = new BlockLayout(6, 6, 16); return true;
+                case TextureFormat.ASTC_8x8: layout = new BlockLayout(8, 8, 16); return true;
+                case TextureFormat.RGBA32:
+                case TextureFormat.ARGB32:
+                case TextureFormat.BGRA32: layout = new BlockLayout(1, 1, 4); return true;
+                case TextureFormat.RGB24: layout = new BlockLayout(1, 1, 3); return true;
+                case TextureFormat.R8: layout = new BlockLayout(1, 1, 1); return true;
+                default: layout = default; return false;
             }
         }
 
+        /// <summary>Raw mip chain of a texture plus lazily decoded RGBA8 mips.</summary>
+        private sealed class SourceMips
+        {
+            public readonly Texture2D tex;
+            public readonly BlockLayout layout;
+            public readonly byte[] raw;
+            public readonly int[] offsets;
+            private readonly byte[][] _decoded;
+
+            private SourceMips(Texture2D tex, BlockLayout layout, byte[] raw)
+            {
+                this.tex = tex;
+                this.layout = layout;
+                this.raw = raw;
+                offsets = new int[tex.mipmapCount];
+                for (int m = 1; m < offsets.Length; m++)
+                    offsets[m] = offsets[m - 1] + TexelMath.MipBytes(layout, tex.width, tex.height, m - 1);
+                _decoded = new byte[tex.mipmapCount][];
+            }
+
+            public int Width(int mip) => TexelMath.MipDim(tex.width, mip);
+            public int Height(int mip) => TexelMath.MipDim(tex.height, mip);
+            public int Bytes(int mip) => TexelMath.MipBytes(layout, tex.width, tex.height, mip);
+
+            /// <summary>Returns null unless the raw bytes provably decode to what the GPU samples.</summary>
+            public static SourceMips TryOpen(Texture2D tex)
+            {
+                if (tex == null || tex.width <= 0 || tex.height <= 0 || IsBuiltInUnityAsset(tex)
+                    || (long)tex.width * tex.height > 16777216L || !TryGetBlockLayout(tex.format, out var layout))
+                    return null;
+                int total = TexelMath.ChainBytes(layout, tex.width, tex.height, tex.mipmapCount);
+
+                if (tex.isReadable)
+                {
+                    var bytes = tex.GetRawTextureData();
+                    return bytes != null && bytes.Length == total ? new SourceMips(tex, layout, bytes) : null;
+                }
+
+                if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null || (tex.streamingMipmaps && tex.loadedMipmapLevel > 0))
+                    return null;
+                byte[] reference = TryReadRgba8Bytes(tex);
+                if (reference == null) return null;
+                // CopyTexture into CPU memory is not a documented guarantee for non-readable sources.
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    var bytes = attempt == 0 ? TryAsyncReadback(tex, layout, total) : TryStagingCopy(tex, total);
+                    if (bytes == null) continue;
+                    var candidate = new SourceMips(tex, layout, bytes);
+                    var mip0 = candidate.Decode(0);
+                    if (mip0 != null && NativeBridge.BytesEqualExact(mip0, reference)) return candidate;
+                }
+                return null;
+            }
+
+            public byte[] Decode(int mip)
+            {
+                if (_decoded[mip] != null) return _decoded[mip];
+                var blocks = new byte[Bytes(mip)];
+                Buffer.BlockCopy(raw, offsets[mip], blocks, 0, blocks.Length);
+                return _decoded[mip] = DecodeBlocks(blocks, Width(mip), Height(mip), tex.format, layout, tex.isDataSRGB);
+            }
+        }
+
+        private static byte[] TryAsyncReadback(Texture2D tex, BlockLayout layout, int total)
+        {
+            try
+            {
+                if (!SystemInfo.supportsAsyncGPUReadback
+                    || !SystemInfo.IsFormatSupported(tex.graphicsFormat, FormatUsage.ReadPixels))
+                    return null;
+                var bytes = new byte[total];
+                int offset = 0;
+                for (int m = 0; m < tex.mipmapCount; m++)
+                {
+                    var req = AsyncGPUReadback.Request(tex, m);
+                    req.WaitForCompletion();
+                    int expected = TexelMath.MipBytes(layout, tex.width, tex.height, m);
+                    if (req.hasError) return null;
+                    var data = req.GetData<byte>();
+                    if (data.Length != expected) return null;
+                    Unity.Collections.NativeArray<byte>.Copy(data, 0, bytes, offset, expected);
+                    offset += expected;
+                }
+                return bytes;
+            }
+            catch { return null; }
+        }
+
+        private static byte[] TryStagingCopy(Texture2D tex, int total)
+        {
+            Texture2D staging = null;
+            try
+            {
+                staging = new Texture2D(tex.width, tex.height, tex.format, tex.mipmapCount, !tex.isDataSRGB);
+                Graphics.CopyTexture(tex, staging);
+                var bytes = staging.GetRawTextureData();
+                return bytes != null && bytes.Length == total ? bytes : null;
+            }
+            catch { return null; }
+            finally { if (staging != null) UnityEngine.Object.DestroyImmediate(staging); }
+        }
+
+        private static byte[] DecodeBlocks(byte[] blocks, int w, int h, TextureFormat fmt, BlockLayout l, bool srgb)
+        {
+            int pw = TexelMath.BlocksAcross(w, l.W) * l.W, ph = TexelMath.BlocksAcross(h, l.H) * l.H;
+            Texture2D staging = null;
+            try
+            {
+                staging = new Texture2D(pw, ph, fmt, false, !srgb) { filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
+                staging.LoadRawTextureData(blocks);
+                // A non-readable staging texture forces the hardware decoder that will sample the result.
+                bool useGpu = l.W > 1 && SystemInfo.graphicsDeviceType != GraphicsDeviceType.Null;
+                staging.Apply(false, makeNoLongerReadable: useGpu);
+                var padded = TryReadRgba8Bytes(staging);
+                if (padded == null || (pw == w && ph == h)) return padded;
+                var rgba = new byte[w * h * 4];
+                for (int y = 0; y < h; y++) Buffer.BlockCopy(padded, y * pw * 4, rgba, y * w * 4, w * 4);
+                return rgba;
+            }
+            catch { return null; }
+            finally { if (staging != null) UnityEngine.Object.DestroyImmediate(staging); }
+        }
+
+        // Guards against an encoder fallback; only mips below the preserved range are ever encoded.
+        private const int MaxTailEncodeError = 16;
+
+        private static byte[] EncodeTailMip(byte[] rgba, int w, int h, TextureFormat fmt, BlockLayout l, bool srgb, ref int maxErr)
+        {
+            if (l.W == 1)
+            {
+                var o = new byte[w * h * l.Bytes];
+                int[] order = fmt == TextureFormat.ARGB32 ? new[] { 3, 0, 1, 2 }
+                    : fmt == TextureFormat.BGRA32 ? new[] { 2, 1, 0, 3 } : new[] { 0, 1, 2, 3 };
+                for (int i = 0; i < w * h; i++)
+                    for (int c = 0; c < l.Bytes; c++) o[i * l.Bytes + c] = rgba[i * 4 + order[c]];
+                return o;
+            }
+
+            int pw = TexelMath.BlocksAcross(w, l.W) * l.W, ph = TexelMath.BlocksAcross(h, l.H) * l.H;
+            var px = new Color32[pw * ph];
+            for (int y = 0; y < ph; y++)
+                for (int x = 0; x < pw; x++)
+                {
+                    int i = (Math.Min(y, h - 1) * w + Math.Min(x, w - 1)) * 4;
+                    px[y * pw + x] = new Color32(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+                }
+            var temp = new Texture2D(pw, ph, TextureFormat.RGBA32, false, !srgb);
+            try
+            {
+                temp.SetPixels32(px);
+                temp.Apply(false, false);
+                EditorUtility.CompressTexture(temp, NormalizeCompressTargetFormat(fmt), TextureCompressionQuality.Best);
+                var blocks = temp.GetRawTextureData();
+                if (NormalizeCompressTargetFormat(temp.format) != NormalizeCompressTargetFormat(fmt)
+                    || blocks.Length != TexelMath.MipBytes(l, pw, ph, 0))
+                    return null;
+                var check = DecodeBlocks(blocks, w, h, fmt, l, srgb);
+                if (check == null) return null;
+                int err = 0;
+                for (int i = 0; i < check.Length; i++) err = Math.Max(err, Math.Abs(check[i] - rgba[i]));
+                maxErr = Math.Max(maxErr, err);
+                return err <= MaxTailEncodeError ? blocks : null;
+            }
+            finally { UnityEngine.Object.DestroyImmediate(temp); }
+        }
+
+        private static Texture2D CreateFromRaw(
+            Texture2D like, int w, int h, TextureFormat fmt, int mipCount, byte[] raw,
+            TextureWrapMode wrapU, TextureWrapMode wrapV, string suffix)
+        {
+            var dst = new Texture2D(w, h, fmt, mipCount, !like.isDataSRGB)
+            {
+                name = like.name + suffix,
+                wrapModeU = wrapU,
+                wrapModeV = wrapV,
+                filterMode = like.filterMode,
+                anisoLevel = like.anisoLevel,
+                mipMapBias = like.mipMapBias
+            };
+            dst.LoadRawTextureData(raw);
+            dst.Apply(false, makeNoLongerReadable: false);
+            PendingCpuRelease.Add(dst);
+            return dst;
+        }
+
+        private const int MinPreservedMip = 2;
+
+        private struct TransplantStats
+        {
+            public int preservedMip, mipCount, maxTailErr;
+            public string Describe() => preservedMip >= mipCount - 1
+                ? "all mips verbatim"
+                : $"mips 0-{preservedMip} verbatim, {preservedMip + 1}-{mipCount - 1} resampled (maxErr={maxTailErr})";
+        }
+
+        /// <summary>Moves whole compressed blocks between textures without decoding them.</summary>
+        /// <remarks>Mips too small to stay block-aligned are resampled from the same source mip.</remarks>
+        private static bool TryBlockTransplantRegions(
+            SourceMips src, List<BlockRegion> regions, int dstW, int dstH,
+            TextureWrapMode wrapU, TextureWrapMode wrapV, string suffix, out Texture2D dst, out TransplantStats stats,
+            byte[] sealColor = null, bool sealU = false, bool sealV = false, int maxKeep = int.MaxValue)
+        {
+            dst = null;
+            stats = default;
+            var tex = src.tex;
+            var l = src.layout;
+            int mipCount = tex.mipmapCount > 1 ? Math.Min(tex.mipmapCount, TexelMath.FullMipCount(dstW, dstH)) : 1;
+            int keep = Math.Min(maxKeep, TexelMath.PreservedMip(regions, l, tex.width, tex.height, dstW, dstH, mipCount));
+            if (keep < Math.Min(MinPreservedMip, mipCount - 1)) return false;
+            stats.preservedMip = keep;
+            stats.mipCount = mipCount;
+
+            int cellW = l.W << keep, cellH = l.H << keep;
+            int gridW = TexelMath.BlocksAcross(dstW, cellW), gridH = TexelMath.BlocksAcross(dstH, cellH);
+            var owner = TexelMath.BuildOwnerGrid(regions, cellW, cellH, gridW, gridH);
+            if (owner == null) return false;
+
+            // Filling the gutter with true source surroundings keeps anisotropic footprints exact.
+            var copies = new List<BlockRegion>(regions);
+            foreach (int cell in TexelMath.FloodOwners(owner, gridW, gridH))
+            {
+                var r = regions[owner[cell]];
+                int dx = cell % gridW * cellW, dy = cell / gridW * cellH;
+                int sx = dx - r.DstX + r.SrcX, sy = dy - r.DstY + r.SrcY;
+                if (sx >= 0 && sy >= 0 && sx + cellW <= tex.width && sy + cellH <= tex.height)
+                    copies.Add(new BlockRegion(sx, sy, dx, dy, Math.Min(cellW, dstW - dx), Math.Min(cellH, dstH - dy)));
+            }
+
+            var raw = new byte[TexelMath.ChainBytes(l, dstW, dstH, mipCount)];
+            int offset = 0;
+            for (int m = 0; m < mipCount; m++)
+            {
+                int mw = TexelMath.MipDim(dstW, m), mh = TexelMath.MipDim(dstH, m);
+                if (m <= keep)
+                {
+                    // Graphics.CopyTexture never fills CPU data for compressed regions, and builds serialize CPU data.
+                    foreach (var r in copies)
+                        TexelMath.CopyBlocks(src.raw, src.offsets[m], src.Width(m), src.Height(m), raw, offset, mw, r, m, l);
+                }
+                else
+                {
+                    var srcMip = src.Decode(m);
+                    if (srcMip == null) return false;
+                    var rgba = TexelMath.ComposeMip(
+                        srcMip, src.Width(m), src.Height(m), tex.width, tex.height, mw, mh, dstW, dstH,
+                        regions, owner, cellW, cellH, gridW, tex.isDataSRGB);
+                    if (sealColor != null)
+                    {
+                        for (int y = 0; y < mh; y++)
+                            for (int x = 0; x < mw; x++)
+                                if ((sealU && (x == 0 || x == mw - 1)) || (sealV && (y == 0 || y == mh - 1)))
+                                    Buffer.BlockCopy(sealColor, 0, rgba, (y * mw + x) * 4, 4);
+                    }
+                    var blocks = EncodeTailMip(rgba, mw, mh, tex.format, l, tex.isDataSRGB, ref stats.maxTailErr);
+                    if (blocks == null) return false;
+                    Buffer.BlockCopy(blocks, 0, raw, offset, blocks.Length);
+                }
+                offset += TexelMath.MipBytes(l, dstW, dstH, m);
+            }
+            dst = CreateFromRaw(tex, dstW, dstH, tex.format, mipCount, raw, wrapU, wrapV, suffix);
+            return true;
+        }
+
+        /// <summary>Renderer slots that use one material.</summary>
+        private sealed class MaterialUsage
+        {
+            public readonly List<(Renderer r, Mesh mesh, int slot)> users = new List<(Renderer, Mesh, int)>();
+            public bool swapAnimated;
+            private bool _loaded;
+            private float[] _triUvs;
+
+            /// <summary>Returns UV0 per triangle corner, or null when any user cannot be proven.</summary>
+            public float[] GetTriangleUvs()
+            {
+                if (_loaded) return _triUvs;
+                _loaded = true;
+                var seen = new HashSet<(Mesh, int)>();
+                var acc = new List<float>();
+                var uvs = new List<Vector2>();
+                foreach (var (_, mesh, slot) in users)
+                {
+                    if (mesh == null || mesh.subMeshCount == 0) return null;
+                    int sub = Math.Min(slot, mesh.subMeshCount - 1);
+                    if (!seen.Add((mesh, sub))) continue;
+                    if (!mesh.isReadable || !AllSubmeshesAreTriangles(mesh) || !mesh.HasVertexAttribute(VertexAttribute.TexCoord0))
+                        return null;
+                    mesh.GetUVs(0, uvs);
+                    if (uvs.Count != mesh.vertexCount) return null;
+                    foreach (int vi in mesh.GetTriangles(sub))
+                    {
+                        Vector2 uv = uvs[vi];
+                        if (!float.IsFinite(uv.x) || !float.IsFinite(uv.y)) return null;
+                        acc.Add(uv.x);
+                        acc.Add(uv.y);
+                    }
+                }
+                return _triUvs = acc.ToArray();
+            }
+        }
+
+        private sealed class TextureUsageScan
+        {
+            public readonly Dictionary<Material, MaterialUsage> mats = new Dictionary<Material, MaterialUsage>();
+            public readonly Dictionary<Texture2D, List<(Material mat, string prop)>> refs = new Dictionary<Texture2D, List<(Material, string)>>();
+
+            public TextureUsageScan(GameObject root, HashSet<string> matSwapAnimatedPaths)
+            {
+                foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+                {
+                    if (r == null) continue;
+                    var shared = r.sharedMaterials;
+                    if (shared == null) continue;
+                    bool swapAnimated = IsPathOrHierarchyAnimated(
+                        AnimationUtility.CalculateTransformPath(r.transform, root.transform), matSwapAnimatedPaths);
+                    Mesh mesh = GetRendererMesh(r);
+                    for (int s = 0; s < shared.Length; s++)
+                    {
+                        var mat = shared[s];
+                        if (mat == null || mat.shader == null) continue;
+                        if (!mats.TryGetValue(mat, out var usage))
+                        {
+                            mats[mat] = usage = new MaterialUsage();
+                            foreach (string pn in TexturePropertyNames(mat))
+                            {
+                                if (!(mat.GetTexture(pn) is Texture2D t) || t == null) continue;
+                                if (!refs.TryGetValue(t, out var list)) refs[t] = list = new List<(Material, string)>();
+                                list.Add((mat, pn));
+                            }
+                        }
+                        usage.swapAnimated |= swapAnimated;
+                        usage.users.Add((r, mesh, s));
+                    }
+                }
+            }
+
+            public bool AnySwapAnimated(List<(Material mat, string prop)> list)
+            {
+                foreach (var (mat, _) in list) if (mats[mat].swapAnimated) return true;
+                return false;
+            }
+        }
+
+        private static IEnumerable<string> TexturePropertyNames(Material mat)
+        {
+            int pc = ShaderUtil.GetPropertyCount(mat.shader);
+            for (int p = 0; p < pc; p++)
+                if (ShaderUtil.GetPropertyType(mat.shader, p) == ShaderUtil.ShaderPropertyType.TexEnv)
+                    yield return ShaderUtil.GetPropertyName(mat.shader, p);
+        }
+
+        /// <summary>Texture and ST edits collected per material and applied once on clones.</summary>
+        private sealed class MaterialEdits
+        {
+            private readonly Dictionary<Material, List<(string prop, Texture2D tex, Vector4? st)>> _edits =
+                new Dictionary<Material, List<(string, Texture2D, Vector4?)>>();
+
+            public void Add(Material mat, string prop, Texture2D tex, Vector4? st = null)
+            {
+                if (!_edits.TryGetValue(mat, out var list)) _edits[mat] = list = new List<(string, Texture2D, Vector4?)>();
+                list.Add((prop, tex, st));
+            }
+
+            public void Apply(TextureUsageScan scan)
+            {
+                foreach (var kv in _edits)
+                {
+                    var clone = UnityEngine.Object.Instantiate(kv.Key);
+                    foreach (var (prop, tex, st) in kv.Value)
+                    {
+                        clone.SetTexture(prop, tex);
+                        if (!st.HasValue) continue;
+                        clone.SetTextureScale(prop, new Vector2(st.Value.x, st.Value.y));
+                        clone.SetTextureOffset(prop, new Vector2(st.Value.z, st.Value.w));
+                    }
+                    ObjectRegistry.RegisterReplacedObject(kv.Key, clone);
+                    foreach (var (r, _, slot) in scan.mats[kv.Key].users)
+                    {
+                        var shared = r.sharedMaterials;
+                        if (slot >= shared.Length) continue;
+                        shared[slot] = clone;
+                        r.sharedMaterials = shared;
+                    }
+                }
+            }
+        }
+
+        private enum LilSampler { Own, MainTex, GlobalRepeat }
+
+        private enum LilUv { Raw, Main }
+
+        private readonly struct LilTexRead
+        {
+            public readonly LilSampler sampler;
+            public readonly LilUv uv;
+            public readonly bool hasSt;
+            public LilTexRead(LilSampler sampler, LilUv uv, bool hasSt) { this.sampler = sampler; this.uv = uv; this.hasSt = hasSt; }
+        }
+
+        // Transcribed from lil_common_frag.hlsl, lil_common_vert.hlsl and lil_common_macro.hlsl.
+        // Properties read differently per variant (_SmoothnessTex, _OutlineVectorTex) are omitted on purpose.
+        private static readonly Dictionary<string, LilTexRead> LilTexReads = new Dictionary<string, LilTexRead>
+        {
+            ["_MainTex"] = new LilTexRead(LilSampler.Own, LilUv.Main, false),
+            ["_Main2ndTex"] = new LilTexRead(LilSampler.Own, LilUv.Raw, true),
+            ["_Main3rdTex"] = new LilTexRead(LilSampler.Own, LilUv.Raw, true),
+            ["_EmissionMap"] = new LilTexRead(LilSampler.Own, LilUv.Raw, true),
+            ["_Emission2ndMap"] = new LilTexRead(LilSampler.Own, LilUv.Raw, true),
+            ["_OutlineTex"] = new LilTexRead(LilSampler.Own, LilUv.Raw, true),
+            ["_MainColorAdjustMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_Main2ndBlendMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_Main3rdBlendMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_ShadowColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_Shadow2ndColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_Shadow3rdColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_RimShadeMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_FurMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, false),
+            ["_BumpMap"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_Bump2ndScaleMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_AnisotropyTangentMap"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_AnisotropyScaleMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_AnisotropyShiftNoiseMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_BacklightColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_MetallicGlossMap"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_ReflectionColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_RimColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_MatCapBlendMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_MatCap2ndBlendMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_MatCapBumpMap"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_MatCap2ndBumpMap"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_GlitterColorTex"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_AlphaMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_EmissionBlendMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_Emission2ndBlendMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Main, true),
+            ["_DissolveMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Raw, true),
+            ["_FurNoiseMask"] = new LilTexRead(LilSampler.MainTex, LilUv.Raw, true),
+            ["_Bump2ndMap"] = new LilTexRead(LilSampler.GlobalRepeat, LilUv.Raw, true),
+            ["_ShadowStrengthMask"] = new LilTexRead(LilSampler.GlobalRepeat, LilUv.Main, false),
+            ["_ShadowBorderMask"] = new LilTexRead(LilSampler.GlobalRepeat, LilUv.Main, false),
+            ["_ShadowBlurMask"] = new LilTexRead(LilSampler.GlobalRepeat, LilUv.Main, false),
+            ["_OutlineWidthMask"] = new LilTexRead(LilSampler.GlobalRepeat, LilUv.Main, false),
+            ["_ParallaxMap"] = new LilTexRead(LilSampler.GlobalRepeat, LilUv.Main, false),
+        };
+
+        private static bool IsLilToon(Material mat) => mat != null && mat.HasProperty("_lilToonVersion");
+
+        private static float GetFloatOr0(Material mat, string prop) => mat.HasProperty(prop) ? mat.GetFloat(prop) : 0f;
+
+        private static bool HasLilOutline(Material mat)
+            => mat.shader.name.IndexOf("Outline", StringComparison.OrdinalIgnoreCase) >= 0 || GetFloatOr0(mat, "_UseOutline") != 0f;
+
+        private static bool IsAnimatedOrNonZero(Material mat, string prop, Dictionary<Material, HashSet<string>> matAnimProps)
+            => IsPropAnimatedOnMaterial(mat, prop, matAnimProps) || GetFloatOr0(mat, prop) != 0f;
+
+        /// <summary>Affine map from mesh UV0 to texture UV, plus the parallax excursion.</summary>
+        private readonly struct UvReach
+        {
+            public readonly Vector2 scale, offset;
+            public readonly double marginU, marginV;
+            public UvReach(Vector2 scale, Vector2 offset, double marginU, double marginV)
+            {
+                this.scale = scale; this.offset = offset; this.marginU = marginU; this.marginV = marginV;
+            }
+
+            public (double lo, double hi) Range(float[] tris, bool axisU)
+            {
+                double lo = double.MaxValue, hi = double.MinValue;
+                double s = axisU ? scale.x : scale.y, o = axisU ? offset.x : offset.y, m = axisU ? marginU : marginV;
+                for (int i = axisU ? 0 : 1; i < tris.Length; i += 2)
+                {
+                    double t = tris[i] * s + o;
+                    if (t < lo) lo = t;
+                    if (t > hi) hi = t;
+                }
+                return (lo - m, hi + m);
+            }
+        }
+
+        /// <summary>Resolves how a lilToon material maps UV0 onto a texture, if provable.</summary>
+        private static bool TryGetUvReach(
+            Material mat, string prop, Dictionary<Material, HashSet<string>> matAnimProps, out UvReach reach)
+        {
+            reach = default;
+            if (!IsLilToon(mat) || !LilTexReads.TryGetValue(prop, out var read)) return false;
+            if (IsPropAnimatedOnMaterial(mat, prop + "_ST", matAnimProps)
+                || IsPropAnimatedOnMaterial(mat, prop + "_ScrollRotate", matAnimProps)
+                || IsPropAnimatedOnMaterial(mat, prop + "_UVMode", matAnimProps)
+                || HasUnsupportedLilToonUvTransform(mat, prop)
+                || IsAnimatedOrNonZero(mat, "_ShiftBackfaceUV", matAnimProps))
+                return false;
+
+            Vector2 mainSc = mat.GetTextureScale("_MainTex"), mainOf = mat.GetTextureOffset("_MainTex");
+            bool mainIsUnit = mainSc == Vector2.one && mainOf == Vector2.zero;
+            if (read.uv == LilUv.Main
+                && (IsPropAnimatedOnMaterial(mat, "_MainTex_ST", matAnimProps)
+                    || IsPropAnimatedOnMaterial(mat, "_MainTex_ScrollRotate", matAnimProps)
+                    || HasUnsupportedLilToonUvTransform(mat, "_MainTex")))
+                return false;
+            // Emission masks switch between uv0 and uvMain by variant, so both must coincide.
+            if (!mainIsUnit && (prop == "_EmissionBlendMask" || prop == "_Emission2ndBlendMask")) return false;
+            // The outline pass reads _AlphaMask through _OutlineTex_ST.
+            if (prop == "_AlphaMask" && HasLilOutline(mat)
+                && (!mainIsUnit || !mat.HasProperty("_OutlineTex")
+                    || mat.GetTextureScale("_OutlineTex") != Vector2.one || mat.GetTextureOffset("_OutlineTex") != Vector2.zero
+                    || HasUnsupportedLilToonUvTransform(mat, "_OutlineTex")
+                    || IsPropAnimatedOnMaterial(mat, "_OutlineTex_ST", matAnimProps)
+                    || IsPropAnimatedOnMaterial(mat, "_OutlineTex_ScrollRotate", matAnimProps)))
+                return false;
+
+            Vector2 sc = read.uv == LilUv.Main ? mainSc : Vector2.one, of = read.uv == LilUv.Main ? mainOf : Vector2.zero;
+            Vector2 propSc = read.hasSt ? mat.GetTextureScale(prop) : Vector2.one;
+            Vector2 propOf = read.hasSt ? mat.GetTextureOffset(prop) : Vector2.zero;
+
+            double margin = 0;
+            bool animatedParallax = IsPropAnimatedOnMaterial(mat, "_UseParallax", matAnimProps);
+            if (animatedParallax || GetFloatOr0(mat, "_UseParallax") > 0.5f)
+            {
+                // Backfaces reach the V.z = -0.5 pole of lilParallax, where the shift is unbounded.
+                if (GetFloatOr0(mat, "_Cull") != 2f
+                    || IsPropAnimatedOnMaterial(mat, "_Cull", matAnimProps)
+                    || IsPropAnimatedOnMaterial(mat, "_Parallax", matAnimProps)
+                    || IsPropAnimatedOnMaterial(mat, "_ParallaxOffset", matAnimProps))
+                    return false;
+                double scale = Math.Abs(GetFloatOr0(mat, "_Parallax")), bias = GetFloatOr0(mat, "_ParallaxOffset");
+                double simple = 4.0 * Math.Max(Math.Abs(bias), Math.Abs(1.0 - bias));
+                double pom = (Math.Abs(1.0 - bias) + 2.0) * Math.Max(1.0, Math.Max(Math.Abs(mainSc.x), Math.Abs(mainSc.y)));
+                margin = scale * Math.Max(simple, pom);
+            }
+
+            reach = new UvReach(
+                new Vector2(sc.x * propSc.x, sc.y * propSc.y),
+                new Vector2(of.x * propSc.x + propOf.x, of.y * propSc.y + propOf.y),
+                margin * Math.Abs(propSc.x), margin * Math.Abs(propSc.y));
+            return true;
+        }
+
+        private static TexelAddress ToAddress(bool repeat) => repeat ? TexelAddress.Repeat : TexelAddress.Clamp;
+
+        private static bool MarkReachable(
+            float[] tris, UvReach reach, int w, int h, bool repeatU, bool repeatV, byte[] mask)
+            => TexelMath.RasterizeReachable(
+                tris, w, h, reach.scale.x * (double)w, reach.scale.y * (double)h, reach.offset.x * (double)w, reach.offset.y * (double)h,
+                2.0 + reach.marginU * w, 2.0 + reach.marginV * h, ToAddress(repeatU), ToAddress(repeatV), mask);
+
         private sealed class RepackIsland
         {
-            public int x0, y0, x1, y1; // pixel bbox on group's (maxW, maxH), snapped to snapStep
+            // Exact pixel extents on the group's (maxW, maxH) canvas.
+            public double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            public int x0, y0, x1, y1;
+            public bool atLoX, atLoY, atHiX, atHiY;
+            public double deltaX, deltaY;
+            public byte[] tiles;
+            public readonly List<float> triUvs = new List<float>();
             public readonly Dictionary<Mesh, HashSet<int>> meshVerts = new Dictionary<Mesh, HashSet<int>>();
             public readonly HashSet<Material> tiledMats = new HashSet<Material>();
+
+            public RepackIsland Clone()
+            {
+                var c = new RepackIsland { minX = minX, minY = minY, maxX = maxX, maxY = maxY };
+                c.Absorb(this);
+                return c;
+            }
+
+            public void Absorb(RepackIsland o)
+            {
+                minX = Math.Min(minX, o.minX); minY = Math.Min(minY, o.minY);
+                maxX = Math.Max(maxX, o.maxX); maxY = Math.Max(maxY, o.maxY);
+                atLoX |= o.atLoX; atLoY |= o.atLoY; atHiX |= o.atHiX; atHiY |= o.atHiY;
+                triUvs.AddRange(o.triUvs);
+                tiledMats.UnionWith(o.tiledMats);
+                foreach (var kv in o.meshVerts)
+                {
+                    if (!meshVerts.TryGetValue(kv.Key, out var set)) meshVerts[kv.Key] = set = new HashSet<int>();
+                    set.UnionWith(kv.Value);
+                }
+            }
+        }
+
+        private sealed class RepackPlan
+        {
+            public List<RepackIsland> islands;
+            public readonly List<BlockRegion> regions = new List<BlockRegion>();
+            public int newW, newH;
+            public string kind;
+        }
+
+        /// <summary>Computes the grid that keeps whole blocks through `preserve` mips.</summary>
+        /// <remarks>`need` is the texel reach of bilinear filtering at the last preserved mip.</remarks>
+        private static bool TryGetBlockSnap(
+            IEnumerable<Texture2D> textures, int maxW, int maxH, int preserve, out int snap, out int need)
+        {
+            snap = 4;
+            need = 8;
+            foreach (var t in textures)
+            {
+                if (!TryGetBlockLayout(t.format, out var l) || maxW % t.width != 0 || maxH % t.height != 0) return false;
+                int k = Math.Min(preserve, t.mipmapCount - 1), rx = maxW / t.width, ry = maxH / t.height;
+                snap = Lcm(snap, Lcm((l.W << k) * rx, (l.H << k) * ry));
+                need = Math.Max(need, Math.Max(rx, ry) << k);
+                if (snap > 256 || snap * 2 > Math.Min(maxW, maxH)) return false;
+            }
+            return true;
+        }
+
+        private static bool SharesTiledMaterial(RepackIsland a, RepackIsland b)
+            => a.tiledMats.Count > 0 && b.tiledMats.Count > 0 && a.tiledMats.Overlaps(b.tiledMats);
+
+        private static void MergeIslandsWhere(
+            List<RepackIsland> islands, Func<RepackIsland, RepackIsland, bool> related, Action<RepackIsland, RepackIsland> merge)
+        {
+            for (int i = 0; i < islands.Count; i++)
+            {
+                for (int j = i + 1; j < islands.Count; j++)
+                {
+                    if (!related(islands[i], islands[j])) continue;
+                    merge(islands[i], islands[j]);
+                    islands.RemoveAt(j);
+                    // The grown island can now touch any other, so rescan from the start.
+                    i = -1;
+                    break;
+                }
+            }
+        }
+
+        private static RepackPlan PlanIslandRects(
+            List<RepackIsland> raw, int maxW, int maxH, int snap, int need, bool edgeClamps)
+        {
+            var islands = raw.ConvertAll(r => r.Clone());
+            foreach (var isl in islands)
+            {
+                isl.atLoX = isl.minX < need; isl.atHiX = isl.maxX > maxW - need;
+                isl.atLoY = isl.minY < need; isl.atHiY = isl.maxY > maxH - need;
+                if (!edgeClamps && (isl.atLoX || isl.atHiX || isl.atLoY || isl.atHiY)) return null;
+                isl.x0 = (int)Math.Floor(Math.Max(0, isl.minX - need) / snap) * snap;
+                isl.y0 = (int)Math.Floor(Math.Max(0, isl.minY - need) / snap) * snap;
+                isl.x1 = (int)Math.Ceiling(Math.Min(maxW, isl.maxX + need) / snap) * snap;
+                isl.y1 = (int)Math.Ceiling(Math.Min(maxH, isl.maxY + need) / snap) * snap;
+                if (isl.x1 > maxW || isl.y1 > maxH) return null;
+            }
+            MergeIslandsWhere(
+                islands,
+                (a, b) => (a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1) || SharesTiledMaterial(a, b),
+                (a, b) =>
+                {
+                    a.x0 = Math.Min(a.x0, b.x0); a.y0 = Math.Min(a.y0, b.y0);
+                    a.x1 = Math.Max(a.x1, b.x1); a.y1 = Math.Max(a.y1, b.y1);
+                    a.Absorb(b);
+                });
+
+            var widths = islands.ConvertAll(i => i.x1 - i.x0).ToArray();
+            var heights = islands.ConvertAll(i => i.y1 - i.y0).ToArray();
+            if (!NativeBridge.TryPackRectsPot(widths, heights, maxW, maxH, snap, Math.Max(8, snap), out var px, out var py, out int newW, out int newH))
+                return null;
+
+            var plan = new RepackPlan { islands = islands, newW = newW, newH = newH, kind = "rects" };
+            for (int i = 0; i < islands.Count; i++)
+            {
+                var isl = islands[i];
+                // Clamped borders survive only when they land on the same canvas border.
+                if ((isl.atLoX && px[i] != 0) || (isl.atLoY && py[i] != 0)
+                    || (isl.atHiX && px[i] + widths[i] != newW) || (isl.atHiY && py[i] + heights[i] != newH))
+                    return null;
+                isl.deltaX = px[i] - isl.x0;
+                isl.deltaY = py[i] - isl.y0;
+                plan.regions.Add(new BlockRegion(isl.x0, isl.y0, px[i], py[i], widths[i], heights[i]));
+            }
+            return plan;
+        }
+
+        /// <summary>Packs occupied tiles instead of boxes so concave islands can interlock.</summary>
+        private static RepackPlan PlanIslandTiles(List<RepackIsland> raw, int maxW, int maxH, int tile, int need)
+        {
+            if (maxW % tile != 0 || maxH % tile != 0) return null;
+            int gridW = maxW / tile, gridH = maxH / tile;
+            double grow = Math.Max(need, tile / 2);
+            var islands = raw.ConvertAll(r => r.Clone());
+            foreach (var isl in islands)
+            {
+                if (isl.minX < need || isl.minY < need || isl.maxX > maxW - need || isl.maxY > maxH - need) return null;
+                isl.x0 = Math.Max(0, (int)Math.Floor((isl.minX - grow) / tile));
+                isl.y0 = Math.Max(0, (int)Math.Floor((isl.minY - grow) / tile));
+                isl.x1 = Math.Min(gridW, (int)Math.Floor((isl.maxX + grow) / tile) + 1);
+                isl.y1 = Math.Min(gridH, (int)Math.Floor((isl.maxY + grow) / tile) + 1);
+                int w = isl.x1 - isl.x0, h = isl.y1 - isl.y0;
+                isl.tiles = new byte[w * h];
+                if (!TexelMath.RasterizeReachable(
+                        isl.triUvs.ToArray(), w, h, gridW, gridH, -isl.x0, -isl.y0, grow / tile, grow / tile,
+                        TexelAddress.Discard, TexelAddress.Discard, isl.tiles))
+                    return null;
+            }
+            // Stacked islands move together; lightly touching ones may duplicate a shared tile instead.
+            MergeIslandsWhere(islands, (a, b) => SharesTiledMaterial(a, b) || SharesMostTiles(a, b), MergeTiles);
+
+            var masks = islands.ConvertAll(i => new NativeBridge.TileMask(i.x1 - i.x0, i.y1 - i.y0, i.tiles));
+            if (!NativeBridge.PackTileMasksPot(masks, tile, maxW, maxH, 1, out var px, out var py, out int newW, out int newH))
+                return null;
+
+            var plan = new RepackPlan { islands = islands, newW = newW, newH = newH, kind = "tile masks" };
+            for (int i = 0; i < islands.Count; i++)
+            {
+                var isl = islands[i];
+                int w = isl.x1 - isl.x0;
+                isl.deltaX = (double)(px[i] - isl.x0) * tile;
+                isl.deltaY = (double)(py[i] - isl.y0) * tile;
+                for (int y = 0; y < isl.y1 - isl.y0; y++)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (isl.tiles[y * w + x] == 0) continue;
+                        int run = 1;
+                        while (x + run < w && isl.tiles[y * w + x + run] != 0) run++;
+                        plan.regions.Add(new BlockRegion(
+                            (isl.x0 + x) * tile, (isl.y0 + y) * tile, (px[i] + x) * tile, (py[i] + y) * tile, run * tile, tile));
+                        x += run;
+                    }
+                }
+            }
+            return plan;
+        }
+
+        private static bool SharesMostTiles(RepackIsland a, RepackIsland b)
+        {
+            int x0 = Math.Max(a.x0, b.x0), x1 = Math.Min(a.x1, b.x1), y0 = Math.Max(a.y0, b.y0), y1 = Math.Min(a.y1, b.y1);
+            if (x0 >= x1 || y0 >= y1) return false;
+            int shared = 0, countA = 0, countB = 0;
+            foreach (byte t in a.tiles) countA += t;
+            foreach (byte t in b.tiles) countB += t;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++)
+                    shared += a.tiles[(y - a.y0) * (a.x1 - a.x0) + x - a.x0] & b.tiles[(y - b.y0) * (b.x1 - b.x0) + x - b.x0];
+            return shared * 2 >= Math.Min(countA, countB) && shared > 0;
+        }
+
+        private static void MergeTiles(RepackIsland a, RepackIsland b)
+        {
+            int x0 = Math.Min(a.x0, b.x0), x1 = Math.Max(a.x1, b.x1), y0 = Math.Min(a.y0, b.y0), y1 = Math.Max(a.y1, b.y1);
+            var tiles = new byte[(x1 - x0) * (y1 - y0)];
+            foreach (var s in new[] { a, b })
+                for (int y = s.y0; y < s.y1; y++)
+                    for (int x = s.x0; x < s.x1; x++)
+                        tiles[(y - y0) * (x1 - x0) + x - x0] |= s.tiles[(y - s.y0) * (s.x1 - s.x0) + x - s.x0];
+            a.x0 = x0; a.x1 = x1; a.y0 = y0; a.y1 = y1;
+            a.tiles = tiles;
+            a.Absorb(b);
+        }
+
+        private static readonly int[] PreserveLevels = { 3, 2 };
+
+        private static RepackPlan PlanRepack(
+            List<RepackIsland> raw, IEnumerable<Texture2D> textures, int maxW, int maxH, bool edgeClamps)
+        {
+            foreach (bool useTiles in new[] { false, true })
+                foreach (int preserve in PreserveLevels)
+                {
+                    if (!TryGetBlockSnap(textures, maxW, maxH, preserve, out int snap, out int need)) continue;
+                    var plan = useTiles
+                        ? PlanIslandTiles(raw, maxW, maxH, snap, need)
+                        : PlanIslandRects(raw, maxW, maxH, snap, need, edgeClamps);
+                    if (plan != null) return plan;
+                }
+            return null;
+        }
+
+        /// <summary>Checks whether other texture reads depend on the wrap mode of _MainTex.</summary>
+        private static bool SharesMainSampler(Material mat, int tiledPropCount)
+            => IsLilToon(mat) && (tiledPropCount > 0 || mat.HasProperty("_TriMask"));
+
+        /// <summary>Collects the materials drawn on each submesh across all renderers.</summary>
+        private static Dictionary<(Mesh, int), HashSet<Material>> CollectSubmeshMaterials(GameObject root)
+        {
+            var map = new Dictionary<(Mesh, int), HashSet<Material>>();
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                var mesh = r != null ? GetRendererMesh(r) : null;
+                var mats = r != null ? r.sharedMaterials : null;
+                if (mesh == null || mesh.subMeshCount == 0 || mats == null) continue;
+                for (int s = 0; s < mats.Length; s++)
+                {
+                    if (mats[s] == null) continue;
+                    var key = (mesh, Math.Min(s, mesh.subMeshCount - 1));
+                    if (!map.TryGetValue(key, out var set)) map[key] = set = new HashSet<Material>();
+                    set.Add(mats[s]);
+                }
+            }
+            return map;
+        }
+
+        /// <summary>Checks that every listed texture is sampled with Clamp on both axes.</summary>
+        private static bool SamplesClampAtEdges(Material mat, IEnumerable<(string prop, Texture2D tex)> props)
+        {
+            foreach (var (prop, tex) in props)
+            {
+                var sampler = tex;
+                if (IsLilToon(mat) && (!TryGetSamplerSource(mat, prop, tex, out sampler, out _) || sampler == null)) return false;
+                if (sampler.wrapModeU != TextureWrapMode.Clamp || sampler.wrapModeV != TextureWrapMode.Clamp) return false;
+            }
+            return true;
         }
 
         private static bool IsUniformTinyTexture(Texture2D t, Dictionary<Texture2D, bool> cache)
@@ -2743,10 +3615,8 @@ namespace ZeroLoss.Editor
 
         /// <summary>
         /// Connected-component 1:1 texel UV island repacker (translation-only, zero rotation/scaling).
-        /// Works across all shaders (including PCSS4lilToon, lilToon, Poiyomi, Standard):
-        /// extracts UV-connected islands, merges overlapping island boxes, packs them into a smaller
-        /// power-of-two canvas with Rust native packer + mipmap gutter dilation, and updates UV0
-        /// (plus exact inverse _ST for tiled detail maps). Only commits on strict net GPU VRAM reduction.
+        /// Islands sit on a grid that keeps whole compressed blocks intact, are packed as boxes or as
+        /// occupied-tile masks, and move by block transplant. Commits only on strict net VRAM reduction.
         /// </summary>
         internal static void RepackUnusedUvIslandsLossless(
             GameObject root, HashSet<string> matSwapAnimatedPaths, Dictionary<string, HashSet<string>> animatedMatPropsByPath)
@@ -2757,6 +3627,7 @@ namespace ZeroLoss.Editor
             var matToTex = new Dictionary<Material, HashSet<Texture2D>>();
             var matUsers = new Dictionary<Material, List<(Renderer r, Mesh mesh, int matSlot, int effSub)>>();
             var blockedMats = new HashSet<Material>();
+            var submeshMats = CollectSubmeshMaterials(root);
 
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
             {
@@ -2798,6 +3669,8 @@ namespace ZeroLoss.Editor
             }
 
             // Build connected components of materials sharing any LARGE (>=1024) UV0 texture.
+            int committedGroups = 0;
+            long totalBefore = 0, totalAfter = 0;
             // Small shared helper masks (<=512) are cloned per-component if needed and accounted for
             // in the net GPU VRAM gate (origExclusiveFreedGpuBytes vs newAddedGpuBytes).
             var visitedMats = new HashSet<Material>();
@@ -2840,12 +3713,12 @@ namespace ZeroLoss.Editor
 
                     foreach (var mat in compMats)
                     {
-                        if (blockedMats.Contains(mat) || !matUsers.ContainsKey(mat) || !IsVerifiedUvRemapShader(mat))
+                        if (blockedMats.Contains(mat) || !matUsers.ContainsKey(mat) || !IsVerifiedUvRemapShader(mat)
+                            || BlocksUv0Rewrite(mat, matAnimProps))
                         {
                             compEligible = false;
                             break;
                         }
-                        if (mat.HasProperty("_UseParallax") && mat.GetFloat("_UseParallax") != 0f) { compEligible = false; break; }
 
                         var cProps = new List<(string prop, Texture2D tex)>();
                         var tProps = new List<(string prop, Vector2 sc, Vector2 of)>();
@@ -2853,11 +3726,6 @@ namespace ZeroLoss.Editor
                         for (int p = 0; p < pc; p++)
                         {
                             string pn = ShaderUtil.GetPropertyName(mat.shader, p);
-                            if (pn.EndsWith("_UVMode") && mat.HasProperty(pn) && mat.GetFloat(pn) != 0f)
-                            {
-                                compEligible = false;
-                                break;
-                            }
                             if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
                             if (IsNonUv0UtilityTextureProp(pn)) continue;
                             var t = mat.GetTexture(pn) as Texture2D;
@@ -2875,14 +3743,14 @@ namespace ZeroLoss.Editor
                             var of = mat.GetTextureOffset(pn);
                             if (sc != Vector2.one || of != Vector2.zero)
                             {
-                                if (pn == "_BumpMap" || pn == "_Bump2ndMap")
+                                if (IsLilToon(mat) && (pn == "_BumpMap" || pn == "_Bump2ndMap"))
                                     tProps.Add((pn, sc, of));
                                 else { compEligible = false; break; }
                                 continue;
                             }
 
                             var impType = GetTextureImporterType(t);
-                            if (IsBuiltInUnityAsset(t) || IsHdrTextureFormat(t.format) || !IsStandardColorFormat(t.format)
+                            if (IsBuiltInUnityAsset(t) || !TryGetBlockLayout(t.format, out _)
                                 || (impType != TextureImporterType.Default && impType != TextureImporterType.NormalMap)
                                 || !Mathf.IsPowerOfTwo(t.width) || !Mathf.IsPowerOfTwo(t.height))
                             {
@@ -2901,17 +3769,6 @@ namespace ZeroLoss.Editor
 
                     if (!compEligible || groupTextures.Count == 0 || (maxW < 256 && maxH < 256)) continue;
 
-                    // Compute multi-resolution whole-texel + 4px primary block alignment snap step.
-                    int snapStep = 4;
-                    foreach (var t in groupTextures)
-                    {
-                        if (maxW % t.width != 0 || maxH % t.height != 0) { compEligible = false; break; }
-                        int rx = maxW / t.width;
-                        int ry = maxH / t.height;
-                        snapStep = Lcm(snapStep, Math.Max(rx, ry));
-                    }
-                    if (!compEligible || snapStep > 64) continue;
-
                     // Gather all (mesh, submesh) pairs in this component and verify disjointness from external submeshes.
                     var compMeshSubs = new Dictionary<Mesh, HashSet<int>>();
                     var meshUvsCache = new Dictionary<Mesh, List<Vector2>>();
@@ -2919,7 +3776,9 @@ namespace ZeroLoss.Editor
                     {
                         foreach (var (_, origMesh, _, effSub) in matUsers[mat])
                         {
-                            if (committedMeshSubs.Contains((origMesh, effSub))) { compEligible = false; break; }
+                            // A renderer keeping another material on this submesh would inherit the moved UVs.
+                            if (committedMeshSubs.Contains((origMesh, effSub))
+                                || !submeshMats[(origMesh, effSub)].IsSubsetOf(compMatSet)) { compEligible = false; break; }
                             if (!compMeshSubs.TryGetValue(origMesh, out var sset)) { sset = new HashSet<int>(); compMeshSubs[origMesh] = sset; }
                             sset.Add(effSub);
                         }
@@ -2927,13 +3786,10 @@ namespace ZeroLoss.Editor
                     }
                     if (!compEligible) continue;
 
-                    bool anyRepeatTex = false;
-                    foreach (var t in groupTextures)
-                        if (t.wrapModeU == TextureWrapMode.Repeat || t.wrapModeV == TextureWrapMode.Repeat) { anyRepeatTex = true; break; }
-                    float minValidU = anyRepeatTex ? (0.5f / maxW) : -1e-3f;
-                    float maxValidU = anyRepeatTex ? (1f - 0.5f / maxW) : 1f + 1e-3f;
-                    float minValidV = anyRepeatTex ? (0.5f / maxH) : -1e-3f;
-                    float maxValidV = anyRepeatTex ? (1f - 0.5f / maxH) : 1f + 1e-3f;
+                    bool edgeClamps = true;
+                    foreach (var mat in compMats) edgeClamps &= SamplesClampAtEdges(mat, matCropProps[mat]);
+                    float slack = edgeClamps ? 1e-3f : 0f;
+                    float minValidU = -slack, maxValidU = 1f + slack, minValidV = -slack, maxValidV = 1f + slack;
 
                     foreach (var mkv in compMeshSubs)
                     {
@@ -2981,7 +3837,6 @@ namespace ZeroLoss.Editor
 
                     // Union-Find per mesh across all submeshes in this component to extract UV-connected islands.
                     var islands = new List<RepackIsland>();
-                    const int pad = 8;
 
                     foreach (var mkv in compMeshSubs)
                     {
@@ -3040,19 +3895,27 @@ namespace ZeroLoss.Editor
                             int rv = Find(v);
                             if (!rootToIsland.TryGetValue(rv, out var isl))
                             {
-                                isl = new RepackIsland { x0 = maxW, y0 = maxH, x1 = 0, y1 = 0 };
+                                isl = new RepackIsland();
                                 isl.meshVerts[origMesh] = new HashSet<int>();
                                 rootToIsland[rv] = isl;
                                 islands.Add(isl);
                             }
                             isl.meshVerts[origMesh].Add(v);
                             Vector2 uv = uvs[v];
-                            int px = Mathf.FloorToInt(Mathf.Clamp01(uv.x) * maxW);
-                            int py = Mathf.FloorToInt(Mathf.Clamp01(uv.y) * maxH);
-                            if (px < isl.x0) isl.x0 = px;
-                            if (px + 1 > isl.x1) isl.x1 = px + 1;
-                            if (py < isl.y0) isl.y0 = py;
-                            if (py + 1 > isl.y1) isl.y1 = py + 1;
+                            isl.minX = Math.Min(isl.minX, (double)uv.x * maxW);
+                            isl.maxX = Math.Max(isl.maxX, (double)uv.x * maxW);
+                            isl.minY = Math.Min(isl.minY, (double)uv.y * maxH);
+                            isl.maxY = Math.Max(isl.maxY, (double)uv.y * maxH);
+                        }
+
+                        foreach (int sub in mkv.Value)
+                        {
+                            foreach (int vi in workMesh.GetTriangles(sub))
+                            {
+                                var triUvs = rootToIsland[Find(vi)].triUvs;
+                                triUvs.Add(uvs[vi].x);
+                                triUvs.Add(uvs[vi].y);
+                            }
                         }
 
                         foreach (var stkv in subToTiledMats)
@@ -3067,143 +3930,35 @@ namespace ZeroLoss.Editor
 
                     if (islands.Count == 0) continue;
 
-                    // Pad and snap every island bbox outward to snapStep.
-                    foreach (var isl in islands)
-                    {
-                        int x0 = Math.Max(0, isl.x0 - pad);
-                        int y0 = Math.Max(0, isl.y0 - pad);
-                        int x1 = Math.Min(maxW, isl.x1 + pad);
-                        int y1 = Math.Min(maxH, isl.y1 + pad);
-                        x0 = (x0 / snapStep) * snapStep;
-                        y0 = (y0 / snapStep) * snapStep;
-                        x1 = Math.Min(maxW, ((x1 + snapStep - 1) / snapStep) * snapStep);
-                        y1 = Math.Min(maxH, ((y1 + snapStep - 1) / snapStep) * snapStep);
-                        isl.x0 = x0; isl.y0 = y0; isl.x1 = x1; isl.y1 = y1;
-                    }
+                    var plan = PlanRepack(islands, groupTextures, maxW, maxH, edgeClamps);
+                    if (plan == null) continue;
+                    islands = plan.islands;
+                    int newMaxW = plan.newW, newMaxH = plan.newH;
 
-                    // Merge any overlapping islands (including mirrored/stacked UVs or shared tiled materials).
-                    bool mergedAny = true;
-                    while (mergedAny)
-                    {
-                        mergedAny = false;
-                        for (int i = 0; i < islands.Count && !mergedAny; i++)
-                        {
-                            for (int j = i + 1; j < islands.Count; j++)
-                            {
-                                var a = islands[i];
-                                var b = islands[j];
-                                bool overlap = a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
-                                bool sharedTiledMat = false;
-                                if (!overlap && a.tiledMats.Count > 0 && b.tiledMats.Count > 0)
-                                {
-                                    foreach (var tm in a.tiledMats)
-                                        if (b.tiledMats.Contains(tm)) { sharedTiledMat = true; break; }
-                                }
-                                if (overlap || sharedTiledMat)
-                                {
-                                    a.x0 = Math.Min(a.x0, b.x0);
-                                    a.y0 = Math.Min(a.y0, b.y0);
-                                    a.x1 = Math.Max(a.x1, b.x1);
-                                    a.y1 = Math.Max(a.y1, b.y1);
-                                    foreach (var kv2 in b.meshVerts)
-                                    {
-                                        if (!a.meshVerts.TryGetValue(kv2.Key, out var dstSet)) { dstSet = new HashSet<int>(); a.meshVerts[kv2.Key] = dstSet; }
-                                        dstSet.UnionWith(kv2.Value);
-                                    }
-                                    a.tiledMats.UnionWith(b.tiledMats);
-                                    islands.RemoveAt(j);
-                                    mergedAny = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // Pack island rectangles with Rust native POT shelf packer.
-                    var widths = new int[islands.Count];
-                    var heights = new int[islands.Count];
-                    for (int i = 0; i < islands.Count; i++)
-                    {
-                        widths[i] = islands[i].x1 - islands[i].x0;
-                        heights[i] = islands[i].y1 - islands[i].y0;
-                    }
-                    int gutter = Math.Max(8, snapStep);
-                    if (!NativeBridge.TryPackRectsPot(widths, heights, maxW, maxH, snapStep, gutter, out int[] packedX, out int[] packedY, out int newMaxW, out int newMaxH))
-                        continue;
-
-                    // Repack every texture in the component proportionally at 1:1 exact texel density.
                     long origExclusiveFreedGpuBytes = 0, newGpuBytes = 0;
                     bool texOk = true;
+                    string detail = null;
+                    // Tiled maps read sampler_MainTex, so their address mode must survive the repack.
+                    bool keepWrap = compMats.Exists(m => SharesMainSampler(m, matTiledProps[m].Count));
 
                     foreach (var t in groupTextures)
                     {
-                        int tw = t.width, th = t.height;
-                        if (((long)tw * newMaxW) % maxW != 0 || ((long)th * newMaxH) % maxH != 0)
+                        int rx = maxW / t.width, ry = maxH / t.height;
+                        int tNewW = newMaxW / rx, tNewH = newMaxH / ry;
+                        var src = tNewW < 16 || tNewH < 16 ? null : SourceMips.TryOpen(t);
+                        if (src == null) { texOk = false; break; }
+
+                        var regions = plan.regions.ConvertAll(
+                            r => new BlockRegion(r.SrcX / rx, r.SrcY / ry, r.DstX / rx, r.DstY / ry, r.W / rx, r.H / ry));
+                        if (!TryBlockTransplantRegions(
+                                src, regions, tNewW, tNewH, keepWrap ? t.wrapModeU : TextureWrapMode.Clamp,
+                                keepWrap ? t.wrapModeV : TextureWrapMode.Clamp,
+                                $"_Repack_{tNewW}x{tNewH}", out var repacked, out var stats))
                         {
                             texOk = false;
                             break;
                         }
-                        int tNewW = (int)((long)tw * newMaxW / maxW);
-                        int tNewH = (int)((long)th * newMaxH / maxH);
-                        if (tNewW < 16 || tNewH < 16 || !Mathf.IsPowerOfTwo(tNewW) || !Mathf.IsPowerOfTwo(tNewH))
-                        {
-                            texOk = false;
-                            break;
-                        }
-
-                        var bytes = TryReadRgba8Bytes(t);
-                        if (bytes == null) { texOk = false; break; }
-
-                        var dstPx = new Color32[tNewW * tNewH];
-                        var filled = new bool[tNewW * tNewH];
-                        int rx = maxW / tw;
-                        int ry = maxH / th;
-
-                        for (int idx = 0; idx < islands.Count; idx++)
-                        {
-                            var isl = islands[idx];
-                            int sx0 = isl.x0 / rx;
-                            int sy0 = isl.y0 / ry;
-                            int sw = (isl.x1 - isl.x0) / rx;
-                            int sh = (isl.y1 - isl.y0) / ry;
-                            int dx0 = packedX[idx] / rx;
-                            int dy0 = packedY[idx] / ry;
-                            if (sx0 + sw > tw || sy0 + sh > th || dx0 + sw > tNewW || dy0 + sh > tNewH)
-                            {
-                                texOk = false;
-                                break;
-                            }
-                            for (int dy = 0; dy < sh; dy++)
-                            {
-                                int srcRow = (sy0 + dy) * tw + sx0;
-                                int dstRow = (dy0 + dy) * tNewW + dx0;
-                                for (int dx = 0; dx < sw; dx++)
-                                {
-                                    int si = (srcRow + dx) * 4;
-                                    int di = dstRow + dx;
-                                    dstPx[di] = new Color32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
-                                    filled[di] = true;
-                                }
-                            }
-                        }
-                        if (!texOk) break;
-
-                        DilateUnfilledGutter(dstPx, filled, tNewW, tNewH, iterations: 8);
-
-                        var repacked = new Texture2D(tNewW, tNewH, TextureFormat.RGBA32, t.mipmapCount > 1, !t.isDataSRGB);
-                        repacked.name = $"{t.name}_Repack_{tNewW}x{tNewH}";
-                        repacked.wrapModeU = TextureWrapMode.Clamp;
-                        repacked.wrapModeV = TextureWrapMode.Clamp;
-                        repacked.filterMode = t.filterMode;
-                        repacked.anisoLevel = t.anisoLevel;
-                        repacked.mipMapBias = t.mipMapBias;
-                        repacked.SetPixels32(dstPx);
-                        repacked.Apply(t.mipmapCount > 1, false);
-
-                        var dstFmt = ChooseHardwareCompressedFormat(t, false);
-                        try { EditorUtility.CompressTexture(repacked, dstFmt, TextureCompressionQuality.Normal); }
-                        catch { /* verified via EstimateGpuTextureBytes below */ }
-                        repacked.Apply(false, makeNoLongerReadable: true);
+                        detail = detail ?? stats.Describe();
 
                         bool ownedExclusivelyByComp = texToMats.TryGetValue(t, out var allOwners)
                             && allOwners.IsSubsetOf(compMatSet);
@@ -3232,12 +3987,10 @@ namespace ZeroLoss.Editor
                         var uvs = new List<Vector2>();
                         mClone.GetUVs(0, uvs);
                         var moved = new bool[uvs.Count];
-                        for (int idx = 0; idx < islands.Count; idx++)
+                        foreach (var isl in islands)
                         {
-                            var isl = islands[idx];
                             if (!isl.meshVerts.TryGetValue(origMesh, out var vset)) continue;
-                            double deltaX = packedX[idx] - isl.x0;
-                            double deltaY = packedY[idx] - isl.y0;
+                            double deltaX = isl.deltaX, deltaY = isl.deltaY;
                             foreach (int vi in vset)
                             {
                                 if (moved[vi]) continue;
@@ -3262,13 +4015,10 @@ namespace ZeroLoss.Editor
                         var tProps = matTiledProps[mat];
                         if (tProps.Count > 0)
                         {
-                            int tIdx = -1;
-                            for (int idx = 0; idx < islands.Count; idx++)
-                                if (islands[idx].tiledMats.Contains(mat)) { tIdx = idx; break; }
-                            if (tIdx >= 0)
+                            var tiledIsland = islands.Find(i => i.tiledMats.Contains(mat));
+                            if (tiledIsland != null)
                             {
-                                double deltaX = packedX[tIdx] - islands[tIdx].x0;
-                                double deltaY = packedY[tIdx] - islands[tIdx].y0;
+                                double deltaX = tiledIsland.deltaX, deltaY = tiledIsland.deltaY;
                                 double scaleRatioX = (double)newMaxW / maxW;
                                 double scaleRatioY = (double)newMaxH / maxH;
                                 foreach (var (pn, sc, of) in tProps)
@@ -3313,6 +4063,10 @@ namespace ZeroLoss.Editor
                         }
                     }
                     committed = true;
+                    committedGroups++;
+                    totalBefore += origExclusiveFreedGpuBytes;
+                    totalAfter += newGpuBytes;
+                    Debug.Log($"[ZeroLoss] UV repack '{startMat.name}' {maxW}x{maxH} -> {newMaxW}x{newMaxH} ({islands.Count} islands as {plan.kind}, {detail})");
                 }
                 catch (Exception ex)
                 {
@@ -3324,6 +4078,8 @@ namespace ZeroLoss.Editor
                     Debug.LogWarning($"[ZeroLoss] Skipping UV island repack on group '{startMat?.name}': {ex.Message}");
                 }
             }
+            if (committedGroups > 0)
+                Debug.Log($"[ZeroLoss] UV repack: {committedGroups} groups, {FormatMb(totalBefore)} -> {FormatMb(totalAfter)}");
         }
 
         /// <summary>
@@ -3340,6 +4096,7 @@ namespace ZeroLoss.Editor
             var texToMats = new Dictionary<Texture2D, HashSet<Material>>();
             var matToRenderers = new Dictionary<Material, List<(Renderer r, Mesh mesh, int matSlot, int effSub)>>();
             var blockedMats = new HashSet<Material>();
+            var submeshMats = CollectSubmeshMaterials(root);
 
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
             {
@@ -3375,6 +4132,8 @@ namespace ZeroLoss.Editor
             }
 
             var clonedMeshes = new Dictionary<Mesh, Mesh>();
+            int croppedMats = 0;
+            long totalBefore = 0, totalAfter = 0;
 
             foreach (var kv in matToRenderers)
             {
@@ -3382,21 +4141,11 @@ namespace ZeroLoss.Editor
                 {
                     var mat = kv.Key;
                     var users = kv.Value;
-                    if (blockedMats.Contains(mat) || users.Count == 0 || !IsVerifiedUvRemapShader(mat)) continue;
+                    if (blockedMats.Contains(mat) || users.Count == 0 || !IsVerifiedUvRemapShader(mat)
+                        || BlocksUv0Rewrite(mat, matAnimProps)) continue;
 
                     int pc = ShaderUtil.GetPropertyCount(mat.shader);
                     bool matEligible = true;
-                    for (int p = 0; p < pc; p++)
-                    {
-                        string pn = ShaderUtil.GetPropertyName(mat.shader, p);
-                        if (pn.EndsWith("_UVMode") && mat.HasProperty(pn) && mat.GetFloat(pn) != 0f)
-                        {
-                            matEligible = false;
-                            break;
-                        }
-                    }
-                    if (!matEligible) continue;
-                    if (mat.HasProperty("_UseParallax") && mat.GetFloat("_UseParallax") != 0f) continue;
 
                     var cropProps = new List<(string prop, Texture2D tex, bool isExclusive)>();
                     var tiledStProps = new List<(string prop, Vector2 scale, Vector2 offset)>();
@@ -3426,7 +4175,7 @@ namespace ZeroLoss.Editor
 
                         if (!isUnitSt)
                         {
-                            if (pname == "_BumpMap" || pname == "_Bump2ndMap")
+                            if (IsLilToon(mat) && (pname == "_BumpMap" || pname == "_Bump2ndMap"))
                                 tiledStProps.Add((pname, sc, of));
                             else
                             {
@@ -3436,7 +4185,8 @@ namespace ZeroLoss.Editor
                             continue;
                         }
 
-                        if (IsHdrTextureFormat(t.format) || !IsStandardColorFormat(t.format))
+                        if (IsBuiltInUnityAsset(t) || !TryGetBlockLayout(t.format, out _)
+                            || !Mathf.IsPowerOfTwo(t.width) || !Mathf.IsPowerOfTwo(t.height))
                         {
                             matEligible = false;
                             break;
@@ -3457,7 +4207,8 @@ namespace ZeroLoss.Editor
                         Mesh mesh = clonedMeshes.TryGetValue(origMesh, out var cm) ? cm : origMesh;
                         if (!mesh.isReadable || !AllSubmeshesAreTriangles(mesh)
                             || !mesh.HasVertexAttribute(VertexAttribute.TexCoord0)
-                            || mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord0) != 2)
+                            || mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord0) != 2
+                            || submeshMats[(origMesh, sub)].Count != 1)
                         {
                             meshesEligible = false;
                             break;
@@ -3479,8 +4230,8 @@ namespace ZeroLoss.Editor
                                 meshesEligible = false;
                                 break;
                             }
-                            float cu = Mathf.Clamp01(uv.x);
-                            float cv = Mathf.Clamp01(uv.y);
+                            float cu = uv.x;
+                            float cv = uv.y;
                             if (cu < minU) minU = cu;
                             if (cu > maxU) maxU = cu;
                             if (cv < minV) minV = cv;
@@ -3509,17 +4260,19 @@ namespace ZeroLoss.Editor
                     }
                     if (!meshesEligible || minU > maxU || minV > maxV) continue;
 
-                    const int pad = 8;
-                    int x0 = Math.Max(0, Mathf.FloorToInt(minU * maxTexW) - pad);
-                    int x1 = Math.Min(maxTexW, Mathf.CeilToInt(maxU * maxTexW) + pad);
-                    int y0 = Math.Max(0, Mathf.FloorToInt(minV * maxTexH) - pad);
-                    int y1 = Math.Min(maxTexH, Mathf.CeilToInt(maxV * maxTexH) + pad);
-                    int newMaxW = NextPow2(x1 - x0, 64);
-                    int newMaxH = NextPow2(y1 - y0, 64);
+                    bool edgeClamps = SamplesClampAtEdges(mat, cropProps.ConvertAll(c => (c.prop, c.tex)));
+                    if (!edgeClamps && (minU < 0f || maxU > 1f || minV < 0f || maxV > 1f)) continue;
+
+                    int x0 = 0, y0 = 0, newMaxW = maxTexW, newMaxH = maxTexH;
+                    foreach (int preserve in PreserveLevels)
+                    {
+                        if (!TryGetBlockSnap(cropProps.ConvertAll(c => c.tex), maxTexW, maxTexH, preserve, out int snap, out int need)) continue;
+                        FitAxis((double)minU * maxTexW - need, (double)maxU * maxTexW + need, maxTexW, snap, 64, edgeClamps, out x0, out newMaxW);
+                        FitAxis((double)minV * maxTexH - need, (double)maxV * maxTexH + need, maxTexH, snap, 64, edgeClamps, out y0, out newMaxH);
+                        if ((long)newMaxW * newMaxH <= (long)maxTexW * maxTexH / 2L) break;
+                    }
                     if ((long)newMaxW * newMaxH > (long)maxTexW * maxTexH / 2L) continue;
 
-                    if (x0 + newMaxW > maxTexW) x0 = Math.Max(0, maxTexW - newMaxW);
-                    if (y0 + newMaxH > maxTexH) y0 = Math.Max(0, maxTexH - newMaxH);
                     double u0 = (double)x0 / maxTexW;
                     double v0 = (double)y0 / maxTexH;
                     double spanU = (double)newMaxW / maxTexW;
@@ -3528,53 +4281,26 @@ namespace ZeroLoss.Editor
                     var croppedMap = new Dictionary<Texture2D, Texture2D>();
                     long origExclusiveFreedMem = 0, newAddedMem = 0;
                     bool ok = true;
+                    string detail = null;
+                    bool keepWrap = SharesMainSampler(mat, tiledStProps.Count);
 
                     foreach (var (_, t, isExclusive) in cropProps)
                     {
                         if (croppedMap.ContainsKey(t)) continue;
-                        int tw = t.width, th = t.height;
-                        int tx0 = Math.Max(0, Math.Min(tw - 1, (int)Math.Round(u0 * tw)));
-                        int ty0 = Math.Max(0, Math.Min(th - 1, (int)Math.Round(v0 * th)));
-                        int tNewW = Math.Max(16, (int)Math.Round(spanU * tw));
-                        int tNewH = Math.Max(16, (int)Math.Round(spanV * th));
-                        if (tx0 + tNewW > tw) tx0 = Math.Max(0, tw - tNewW);
-                        if (ty0 + tNewH > th) ty0 = Math.Max(0, th - tNewH);
-                        if (tx0 + tNewW > tw || ty0 + tNewH > th || !Mathf.IsPowerOfTwo(tNewW) || !Mathf.IsPowerOfTwo(tNewH))
+                        int rx = maxTexW / t.width, ry = maxTexH / t.height;
+                        int tNewW = newMaxW / rx, tNewH = newMaxH / ry;
+                        var src = tNewW < 16 || tNewH < 16 ? null : SourceMips.TryOpen(t);
+                        var region = new List<BlockRegion> { new BlockRegion(x0 / rx, y0 / ry, 0, 0, tNewW, tNewH) };
+                        if (src == null || !TryBlockTransplantRegions(
+                                src, region, tNewW, tNewH,
+                                newMaxW < maxTexW && !keepWrap ? TextureWrapMode.Clamp : t.wrapModeU,
+                                newMaxH < maxTexH && !keepWrap ? TextureWrapMode.Clamp : t.wrapModeV,
+                                $"_Crop_{tNewW}x{tNewH}", out var cropped, out var stats))
                         {
                             ok = false;
                             break;
                         }
-
-                        var bytes = TryReadRgba8Bytes(t);
-                        if (bytes == null) { ok = false; break; }
-
-                        var dstPx = new Color32[tNewW * tNewH];
-                        for (int dy = 0; dy < tNewH; dy++)
-                        {
-                            int sy = ty0 + dy;
-                            for (int dx = 0; dx < tNewW; dx++)
-                            {
-                                int sx = tx0 + dx;
-                                int si = (sy * tw + sx) * 4;
-                                dstPx[dy * tNewW + dx] = new Color32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
-                            }
-                        }
-
-                        var cropped = new Texture2D(tNewW, tNewH, TextureFormat.RGBA32, t.mipmapCount > 1, !t.isDataSRGB);
-                        cropped.name = $"{t.name}_Crop_{tNewW}x{tNewH}";
-                        cropped.wrapModeU = TextureWrapMode.Clamp;
-                        cropped.wrapModeV = TextureWrapMode.Clamp;
-                        cropped.filterMode = t.filterMode;
-                        cropped.anisoLevel = t.anisoLevel;
-                        cropped.mipMapBias = t.mipMapBias;
-                        cropped.SetPixels32(dstPx);
-                        cropped.Apply(t.mipmapCount > 1, false);
-
-                        var dstFmt = ChooseHardwareCompressedFormat(t, false);
-                        try { EditorUtility.CompressTexture(cropped, dstFmt, TextureCompressionQuality.Normal); }
-                        catch { /* measure actual mem below */ }
-                        cropped.Apply(false, makeNoLongerReadable: true);
-
+                        detail = detail ?? stats.Describe();
                         if (isExclusive) origExclusiveFreedMem += EstimateGpuTextureBytes(t);
                         newAddedMem += EstimateGpuTextureBytes(cropped);
                         croppedMap[t] = cropped;
@@ -3641,273 +4367,521 @@ namespace ZeroLoss.Editor
                             }
                         }
                     }
+                    croppedMats++;
+                    totalBefore += origExclusiveFreedMem;
+                    totalAfter += newAddedMem;
+                    Debug.Log($"[ZeroLoss] UV crop '{mat.name}' {maxTexW}x{maxTexH} -> {newMaxW}x{newMaxH} ({detail})");
                 }
                 catch (Exception ex)
                 {
                     Debug.LogWarning($"[ZeroLoss] Skipping 1:1 UV crop on '{kv.Key?.name}': {ex.Message}");
                 }
             }
+            if (croppedMats > 0)
+                Debug.Log($"[ZeroLoss] UV crop: {croppedMats} materials, {FormatMb(totalBefore)} -> {FormatMb(totalAfter)}");
         }
 
-        private enum LilSamplerKind { Own, MainTex }
+        private static string FormatMb(long bytes) => $"{bytes / 1048576.0:F2} MB";
 
-        // Verified against lil_common_frag.hlsl & lil_common_macro.hlsl:
-        // OwnSampler properties sample with sampler<Prop> (Clamp on cropped texture is always honored).
-        // MainTexSampler properties sample with sampler_MainTex (safe ONLY when _MainTex is already Clamp).
-        private static readonly Dictionary<string, LilSamplerKind> VerifiedSparseStProps = new Dictionary<string, LilSamplerKind>
+        /// <summary>Fits [lo, hi) into a POT span starting on `step`, or the full axis.</summary>
+        /// <remarks>`edgeClamps` lets a span end on a border the original sampler clamps at.</remarks>
+        private static void FitAxis(
+            double lo, double hi, int size, int step, int minLen, bool edgeClamps, out int origin, out int len)
         {
-            ["_Main2ndTex"] = LilSamplerKind.Own,
-            ["_Main3rdTex"] = LilSamplerKind.Own,
-            ["_EmissionMap"] = LilSamplerKind.Own,
-            ["_Emission2ndMap"] = LilSamplerKind.Own,
-            ["_GlitterColorTex"] = LilSamplerKind.MainTex,
-            ["_MatCapBlendMask"] = LilSamplerKind.MainTex,
-            ["_MatCap2ndBlendMask"] = LilSamplerKind.MainTex,
-            ["_MatCapBumpMap"] = LilSamplerKind.MainTex,
-            ["_AlphaMask"] = LilSamplerKind.MainTex,
-            ["_EmissionBlendMask"] = LilSamplerKind.MainTex,
-            ["_Emission2ndBlendMask"] = LilSamplerKind.MainTex,
-        };
+            origin = 0;
+            len = size;
+            bool pastLo = lo < 0, pastHi = hi > size;
+            if ((pastLo || pastHi) && !edgeClamps) return;
+            int a = (int)Math.Floor(Math.Max(0, lo) / step) * step, b = (int)Math.Ceiling(Math.Min(size, hi));
+            for (int n = NextPow2(b - a, minLen); n < size; n <<= 1)
+            {
+                int o = a + n <= size && !pastHi ? a : (size - n) / step * step;
+                if (o > a || o + n < b || (pastHi && o + n != size)) continue;
+                origin = o;
+                len = n;
+                return;
+            }
+        }
 
-        /// <summary>
-        /// Sparse Border-Clamp ST Cropping (zero mesh UV modification, 1:1 texel density):
-        /// Uses an HLSL-verified sampler-aware whitelist (preventing sampler_MainTex Repeat tiling bugs)
-        /// and seals the outer 1px border ring of every mipmap level >= 1 with the exact background color
-        /// (preventing distance mipmap bleed).
-        /// </summary>
+        private struct CropWindow
+        {
+            public int x, y, w, h, keep;
+        }
+
+        /// <summary>Finds the smallest aligned window holding every mip's bounds plus a margin.</summary>
+        private static bool TryPlanWindow(
+            List<uint[]> bounds, Texture2D tex, BlockLayout l, int margin, Func<CropWindow, bool> accept, out CropWindow best)
+        {
+            best = default;
+            long bestArea = (long)tex.width * tex.height / 2L + 1L;
+            for (int k = bounds.Count - 1; k >= Math.Min(MinPreservedMip, tex.mipmapCount - 1); k--)
+            {
+                long x0 = long.MaxValue, y0 = long.MaxValue, x1 = 0, y1 = 0;
+                for (int m = 0; m <= k; m++)
+                {
+                    var b = bounds[m];
+                    if (b == null) continue;
+                    x0 = Math.Min(x0, (long)b[0] << m);
+                    y0 = Math.Min(y0, (long)b[1] << m);
+                    x1 = Math.Max(x1, ((long)b[2] + 1) << m);
+                    y1 = Math.Max(y1, ((long)b[3] + 1) << m);
+                }
+                if (x1 == 0) continue;
+                long pad = (long)margin << k;
+                var win = new CropWindow { keep = k };
+                FitAxis(x0 - pad, x1 + pad, tex.width, l.W << k, 32, false, out win.x, out win.w);
+                FitAxis(y0 - pad, y1 + pad, tex.height, l.H << k, 32, false, out win.y, out win.h);
+                long area = (long)win.w * win.h;
+                if (area >= bestArea || (win.w >> k) < l.W || (win.h >> k) < l.H || !accept(win)) continue;
+                best = win;
+                bestArea = area;
+            }
+            return best.w != 0;
+        }
+
+        /// <summary>Resolves whose sampler state reads `prop`; null is a global repeat sampler.</summary>
+        private static bool TryGetSamplerSource(Material mat, string prop, Texture2D tex, out Texture2D source, out bool canUnlock)
+        {
+            source = null;
+            canUnlock = false;
+            if (!LilTexReads.TryGetValue(prop, out var read)) return false;
+            if (read.sampler == LilSampler.GlobalRepeat) return true;
+            source = read.sampler == LilSampler.Own ? tex : mat.GetTexture("_MainTex") as Texture2D;
+            if (source == null || !IsClampOrRepeat(source.wrapModeU) || !IsClampOrRepeat(source.wrapModeV)) return false;
+            canUnlock = read.sampler == LilSampler.MainTex;
+            if (prop == "_AlphaMask" && HasLilOutline(mat))
+            {
+                // The outline pass redefines sampler_MainTex as sampler_OutlineTex.
+                var outline = mat.HasProperty("_OutlineTex") ? mat.GetTexture("_OutlineTex") as Texture2D : null;
+                canUnlock = false;
+                return outline != null && outline.wrapModeU == source.wrapModeU && outline.wrapModeV == source.wrapModeV
+                    && outline.filterMode == source.filterMode;
+            }
+            return true;
+        }
+
+        private static bool IsClampOrRepeat(TextureWrapMode m) => m == TextureWrapMode.Clamp || m == TextureWrapMode.Repeat;
+
+        // Mips up to this many texels per axis skip the seam proof; at 1 texel both modes coincide.
+        private const int SeamExemptMipSize = 1;
+
+        /// <summary>Replaces Repeat _MainTex by a bit-exact Clamp clone when provably equal.</summary>
+        private sealed class MainSamplerUnlocker
+        {
+            private readonly TextureUsageScan _scan;
+            private readonly Dictionary<Material, HashSet<string>> _anim;
+            private readonly Dictionary<Texture2D, bool> _proven = new Dictionary<Texture2D, bool>();
+            private readonly HashSet<Texture2D> _committed = new HashSet<Texture2D>();
+            private readonly Dictionary<Texture2D, SourceMips> _mips = new Dictionary<Texture2D, SourceMips>();
+
+            public MainSamplerUnlocker(TextureUsageScan scan, Dictionary<Material, HashSet<string>> anim) { _scan = scan; _anim = anim; }
+
+            public int Count => _committed.Count;
+            public bool IsUnlocked(Texture2D main) => _committed.Contains(main);
+
+            public bool CanUnlock(Texture2D main)
+            {
+                if (!_proven.TryGetValue(main, out bool ok)) _proven[main] = ok = Prove(main);
+                return ok;
+            }
+
+            public bool TryCommit(Texture2D main, MaterialEdits edits)
+            {
+                if (_committed.Contains(main)) return true;
+                var src = CanUnlock(main) ? Open(main) : null;
+                if (src == null) return false;
+                var clone = CreateFromRaw(main, main.width, main.height, main.format, main.mipmapCount, src.raw,
+                    TextureWrapMode.Clamp, TextureWrapMode.Clamp, "_Clamp");
+                foreach (var (mat, prop) in _scan.refs[main]) edits.Add(mat, prop, clone);
+                _committed.Add(main);
+                return true;
+            }
+
+            private SourceMips Open(Texture2D t)
+            {
+                if (!_mips.TryGetValue(t, out var m)) _mips[t] = m = SourceMips.TryOpen(t);
+                return m;
+            }
+
+            private bool Prove(Texture2D main)
+            {
+                // A material left on the original would keep both copies in VRAM.
+                if (!IsClampOrRepeat(main.wrapModeU) || !IsClampOrRepeat(main.wrapModeV)
+                    || _scan.AnySwapAnimated(_scan.refs[main])) return false;
+                foreach (var (mat, prop) in _scan.refs[main])
+                {
+                    if (!LilTexReads.TryGetValue(prop, out var read)) return false;
+                    if (prop != "_MainTex")
+                    {
+                        if (read.sampler == LilSampler.Own && !SeamInvisible(mat, prop, main)) return false;
+                        continue;
+                    }
+                    if (mat.HasProperty("_TriMask")) return false; // lilToonLite samples view-space matcaps with sampler_MainTex.
+                    _anim.TryGetValue(mat, out var mProps);
+                    foreach (string q in TexturePropertyNames(mat))
+                    {
+                        if (IsNonUv0UtilityTextureProp(q) || !(mat.GetTexture(q) is Texture2D t) || t == null) continue;
+                        if (LilTexReads.TryGetValue(q, out var qr) && q != "_MainTex" && qr.sampler != LilSampler.MainTex) continue;
+                        if (IsDisabledFeatureTexProp(mat, q, mProps)) continue;
+                        if (!SeamInvisible(mat, q, t)) return false;
+                    }
+                }
+                return true;
+            }
+
+            private bool SeamInvisible(Material mat, string prop, Texture2D t)
+            {
+                var tris = _scan.mats[mat].GetTriangleUvs();
+                if (tris == null || !TryGetUvReach(mat, prop, _anim, out var reach)) return false;
+                if (tris.Length == 0) return true;
+                var u = reach.Range(tris, true);
+                var v = reach.Range(tris, false);
+                if (u.lo < 0 || v.lo < 0 || u.hi > 1 || v.hi > 1) return false;
+                SourceMips mips = null;
+                for (int m = 0; m < t.mipmapCount; m++)
+                {
+                    int w = TexelMath.MipDim(t.width, m), h = TexelMath.MipDim(t.height, m);
+                    bool safeU = w <= SeamExemptMipSize || (u.lo >= 0.5 / w && u.hi <= 1 - 0.5 / w);
+                    bool safeV = h <= SeamExemptMipSize || (v.lo >= 0.5 / h && v.hi <= 1 - 0.5 / h);
+                    if (safeU && safeV) continue;
+                    mips = mips ?? Open(t);
+                    var px = mips?.Decode(m);
+                    if (px == null || (!safeU && !TexelMath.SeamMatches(px, w, h, true)) || (!safeV && !TexelMath.SeamMatches(px, w, h, false)))
+                        return false;
+                }
+                return true;
+            }
+        }
+
+        /// <summary>Crops lilToon masks through their own _ST by moving whole blocks.</summary>
+        /// <remarks>
+        /// Either the window border is pure background and sampling clamps to it, or every reachable
+        /// texel lies inside the window and the address mode is irrelevant. Other shaders are skipped:
+        /// Unity Standard, for one, never applies _EmissionMap_ST.
+        /// </remarks>
         internal static void CropSparseBorderClampTextures(
             GameObject root, HashSet<string> matSwapAnimatedPaths, Dictionary<string, HashSet<string>> animatedMatPropsByPath)
         {
             var matAnimProps = BuildAnimatedPropsPerMaterial(root, animatedMatPropsByPath);
-            var texOwners = new Dictionary<Texture2D, HashSet<Material>>();
-            var matRenderers = new Dictionary<Material, List<(Renderer r, Mesh mesh, int matSlot, int effSub)>>();
-            var blockedMats = new HashSet<Material>();
+            var scan = new TextureUsageScan(root, matSwapAnimatedPaths);
+            var edits = new MaterialEdits();
+            var unlocker = new MainSamplerUnlocker(scan, matAnimProps);
+            int cropped = 0;
+            long before = 0, after = 0;
 
-            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            foreach (var kv in scan.refs)
             {
-                if (r == null || r.sharedMaterials == null) continue;
-                string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
-                bool blocked = IsPathOrHierarchyAnimated(relPath, matSwapAnimatedPaths);
-                Mesh mesh = GetRendererMesh(r);
-
-                for (int s = 0; s < r.sharedMaterials.Length; s++)
-                {
-                    var mat = r.sharedMaterials[s];
-                    if (mat == null || mat.shader == null) continue;
-                    if (blocked || mesh == null || mesh.subMeshCount == 0) blockedMats.Add(mat);
-                    if (mesh != null && mesh.subMeshCount > 0)
-                    {
-                        int effSub = Math.Min(s, mesh.subMeshCount - 1);
-                        if (!matRenderers.TryGetValue(mat, out var list)) { list = new List<(Renderer, Mesh, int, int)>(); matRenderers[mat] = list; }
-                        list.Add((r, mesh, s, effSub));
-                    }
-                    int pc = ShaderUtil.GetPropertyCount(mat.shader);
-                    for (int p = 0; p < pc; p++)
-                    {
-                        if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
-                        var t = mat.GetTexture(ShaderUtil.GetPropertyName(mat.shader, p)) as Texture2D;
-                        if (t == null) continue;
-                        if (!texOwners.TryGetValue(t, out var set)) { set = new HashSet<Material>(); texOwners[t] = set; }
-                        set.Add(mat);
-                    }
-                }
-            }
-
-            foreach (var kv in matRenderers)
-            {
+                var tex = kv.Key;
                 try
                 {
-                    var origMat = kv.Key;
-                    var users = kv.Value;
-                    if (blockedMats.Contains(origMat) || users.Count == 0) continue;
-
-                    bool uvsInUnitSquare = true;
-                    foreach (var (_, mesh, _, sub) in users)
-                    {
-                        if (!mesh.isReadable || !AllSubmeshesAreTriangles(mesh)
-                            || !mesh.HasVertexAttribute(VertexAttribute.TexCoord0))
-                        {
-                            uvsInUnitSquare = false;
-                            break;
-                        }
-                        var uvs = new List<Vector2>();
-                        mesh.GetUVs(0, uvs);
-                        if (uvs.Count != mesh.vertexCount) { uvsInUnitSquare = false; break; }
-                        var tris = mesh.GetTriangles(sub);
-                        for (int i = 0; i < tris.Length; i++)
-                        {
-                            Vector2 uv = uvs[tris[i]];
-                            if (float.IsNaN(uv.x) || float.IsNaN(uv.y) || uv.x < -1e-3f || uv.x > 1f + 1e-3f || uv.y < -1e-3f || uv.y > 1f + 1e-3f)
-                            {
-                                uvsInUnitSquare = false;
-                                break;
-                            }
-                        }
-                        if (!uvsInUnitSquare) break;
-                    }
-                    if (!uvsInUnitSquare) continue;
-
-                    bool isLilToon = origMat.HasProperty("_lilToonVersion");
-                    var mainTex = origMat.HasProperty("_MainTex") ? origMat.GetTexture("_MainTex") as Texture2D : null;
-                    bool mainTexIsClampedUnit = mainTex != null
-                        && mainTex.wrapModeU == TextureWrapMode.Clamp
-                        && mainTex.wrapModeV == TextureWrapMode.Clamp
-                        && origMat.GetTextureScale("_MainTex") == Vector2.one
-                        && origMat.GetTextureOffset("_MainTex") == Vector2.zero;
-
-                    var shader = origMat.shader;
-                    int propCount = shader.GetPropertyCount();
-                    var swaps = new List<(string prop, Texture2D cropped, Vector2 scale, Vector2 offset)>();
-
-                    for (int p = 0; p < propCount; p++)
-                    {
-                        if (shader.GetPropertyType(p) != ShaderPropertyType.Texture) continue;
-                        string pname = shader.GetPropertyName(p);
-
-                        if (isLilToon)
-                        {
-                            if (!VerifiedSparseStProps.TryGetValue(pname, out var samplerKind)) continue;
-                            if (samplerKind == LilSamplerKind.MainTex && !mainTexIsClampedUnit) continue;
-                        }
-                        else
-                        {
-                            // For non-lilToon shaders, only allow explicit own-ST _EmissionMap (Standard shader).
-                            if (pname != "_EmissionMap" || (shader.GetPropertyFlags(p) & ShaderPropertyFlags.NoScaleOffset) != 0)
-                                continue;
-                        }
-
-                        if (IsPropAnimatedOnMaterial(origMat, pname, matAnimProps)
-                            || IsPropAnimatedOnMaterial(origMat, pname + "_ST", matAnimProps)
-                            || IsPropAnimatedOnMaterial(origMat, pname + "_ScrollRotate", matAnimProps)
-                            || HasUnsupportedLilToonUvTransform(origMat, pname))
-                            continue;
-
-                        var tex = origMat.GetTexture(pname) as Texture2D;
-                        if (tex == null || (tex.width < 256 && tex.height < 256) || !CanSafelyCollapseUniform(tex))
-                            continue;
-                        if (!texOwners.TryGetValue(tex, out var owners) || owners.Count != 1)
-                            continue;
-                        if (origMat.GetTextureScale(pname) != Vector2.one || origMat.GetTextureOffset(pname) != Vector2.zero)
-                            continue;
-
-                        var bytes = TryReadRgba8Bytes(tex);
-                        if (bytes == null) continue;
-
-                        var bg = new byte[4];
-                        if (!NativeBridge.FindNonBorderBboxRgba8(bytes, tex.width, tex.height, out int minX, out int minY, out int maxX, out int maxY, bg))
-                            continue;
-
-                        // Require >=4px pure-bg margin on all 4 outer edges so mip 0..2 stay clean.
-                        if (minX < 4 || minY < 4 || maxX > tex.width - 5 || maxY > tex.height - 5)
-                            continue;
-
-                        const int pad = 8;
-                        int cx0 = Math.Max(0, minX - pad);
-                        int cy0 = Math.Max(0, minY - pad);
-                        int cx1 = Math.Min(tex.width, maxX + 1 + pad);
-                        int cy1 = Math.Min(tex.height, maxY + 1 + pad);
-                        int newW = NextPow2(cx1 - cx0, 32);
-                        int newH = NextPow2(cy1 - cy0, 32);
-                        if ((long)newW * newH > (long)tex.width * tex.height / 2L)
-                            continue;
-
-                        int x0 = Math.Max(0, Math.Min(tex.width - newW, (minX + maxX + 1 - newW) / 2));
-                        int y0 = Math.Max(0, Math.Min(tex.height - newH, (minY + maxY + 1 - newH) / 2));
-                        if (x0 > minX - 4 || y0 > minY - 4 || x0 + newW < maxX + 5 || y0 + newH < maxY + 5)
-                            continue;
-
-                        var dstPx = new Color32[newW * newH];
-                        for (int dy = 0; dy < newH; dy++)
-                        {
-                            int sy = y0 + dy;
-                            for (int dx = 0; dx < newW; dx++)
-                            {
-                                int sx = x0 + dx;
-                                int si = (sy * tex.width + sx) * 4;
-                                dstPx[dy * newW + dx] = new Color32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
-                            }
-                        }
-
-                        var cropped = new Texture2D(newW, newH, TextureFormat.RGBA32, tex.mipmapCount > 1, !tex.isDataSRGB);
-                        cropped.name = $"{tex.name}_SparseCrop_{newW}x{newH}";
-                        cropped.wrapModeU = TextureWrapMode.Clamp;
-                        cropped.wrapModeV = TextureWrapMode.Clamp;
-                        cropped.filterMode = tex.filterMode;
-                        cropped.anisoLevel = tex.anisoLevel;
-                        cropped.mipMapBias = tex.mipMapBias;
-                        cropped.SetPixels32(dstPx);
-                        cropped.Apply(tex.mipmapCount > 1, false);
-
-                        // Seal outer 1px border ring on all mip levels >= 1 with exact bg color so
-                        // clamped outside-window UVs NEVER bleed content tint at long viewing distances.
-                        if (cropped.mipmapCount > 1)
-                        {
-                            var bg32 = new Color32(bg[0], bg[1], bg[2], bg[3]);
-                            for (int mip = 1; mip < cropped.mipmapCount; mip++)
-                            {
-                                int mw = Math.Max(1, newW >> mip);
-                                int mh = Math.Max(1, newH >> mip);
-                                var mp = cropped.GetPixels32(mip);
-                                for (int my = 0; my < mh; my++)
-                                {
-                                    for (int mx = 0; mx < mw; mx++)
-                                    {
-                                        if (mx == 0 || mx == mw - 1 || my == 0 || my == mh - 1)
-                                            mp[my * mw + mx] = bg32;
-                                    }
-                                }
-                                cropped.SetPixels32(mp, mip);
-                            }
-                            cropped.Apply(false, false);
-                        }
-
-                        var dstFmt = ChooseHardwareCompressedFormat(tex, false);
-                        try { EditorUtility.CompressTexture(cropped, dstFmt, TextureCompressionQuality.Normal); }
-                        catch { /* verified via EstimateGpuTextureBytes below */ }
-                        cropped.Apply(false, makeNoLongerReadable: true);
-
-                        if (EstimateGpuTextureBytes(cropped) >= EstimateGpuTextureBytes(tex))
-                        {
-                            UnityEngine.Object.DestroyImmediate(cropped);
-                            continue;
-                        }
-
-                        double u0 = (double)x0 / tex.width;
-                        double v0 = (double)y0 / tex.height;
-                        double spanU = (double)newW / tex.width;
-                        double spanV = (double)newH / tex.height;
-                        var newScale = new Vector2((float)(1.0 / spanU), (float)(1.0 / spanV));
-                        var newOffset = new Vector2((float)(-u0 / spanU), (float)(-v0 / spanV));
-                        swaps.Add((pname, cropped, newScale, newOffset));
-                    }
-
-                    if (swaps.Count == 0) continue;
-
-                    var matClone = UnityEngine.Object.Instantiate(origMat);
-                    foreach (var (pname, cropped, sc, of) in swaps)
-                    {
-                        matClone.SetTexture(pname, cropped);
-                        matClone.SetTextureScale(pname, sc);
-                        matClone.SetTextureOffset(pname, of);
-                    }
-                    ObjectRegistry.RegisterReplacedObject(origMat, matClone);
-
-                    foreach (var (r, _, matSlot, _) in users)
-                    {
-                        var matsArr = r.sharedMaterials;
-                        if (matSlot < matsArr.Length)
-                        {
-                            matsArr[matSlot] = matClone;
-                            r.sharedMaterials = matsArr;
-                        }
-                    }
+                    if (tex.width < 256 && tex.height < 256) continue;
+                    if (!TryCropSparseTexture(scan, tex, kv.Value, matAnimProps, unlocker, edits, out var dst, out string detail)) continue;
+                    cropped++;
+                    before += EstimateGpuTextureBytes(tex);
+                    after += EstimateGpuTextureBytes(dst);
+                    Debug.Log($"[ZeroLoss] Sparse crop '{tex.name}' {tex.width}x{tex.height} -> {dst.width}x{dst.height} ({detail})");
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogWarning($"[ZeroLoss] Skipping sparse border-clamp crop on '{kv.Key?.name}': {ex.Message}");
+                    Debug.LogWarning($"[ZeroLoss] Skipping sparse border-clamp crop on '{tex?.name}': {ex.Message}");
                 }
             }
+            edits.Apply(scan);
+            if (cropped > 0)
+                Debug.Log($"[ZeroLoss] Sparse crop: {cropped} textures, {FormatMb(before)} -> {FormatMb(after)}, {unlocker.Count} _MainTex samplers switched to Clamp");
         }
+
+        private static bool TryCropSparseTexture(
+            TextureUsageScan scan, Texture2D tex, List<(Material mat, string prop)> refs,
+            Dictionary<Material, HashSet<string>> matAnimProps, MainSamplerUnlocker unlocker, MaterialEdits edits,
+            out Texture2D dst, out string detail)
+        {
+            dst = null;
+            detail = null;
+            var impType = GetTextureImporterType(tex);
+            if ((impType != TextureImporterType.Default && impType != TextureImporterType.NormalMap)
+                || !Mathf.IsPowerOfTwo(tex.width) || !Mathf.IsPowerOfTwo(tex.height)
+                || !TryGetBlockLayout(tex.format, out _) || scan.AnySwapAnimated(refs))
+                return false;
+
+            var reads = new List<(float[] tris, UvReach reach, bool repeatU, bool repeatV)>();
+            var toUnlock = new HashSet<Texture2D>();
+            bool containedOnly = false;
+            foreach (var (mat, prop) in refs)
+            {
+                if (!LilTexReads.TryGetValue(prop, out var read) || !read.hasSt
+                    || !TryGetUvReach(mat, prop, matAnimProps, out var reach)
+                    || !TryGetSamplerSource(mat, prop, tex, out var sampler, out bool canUnlock))
+                    return false;
+                var tris = scan.mats[mat].GetTriangleUvs();
+                if (tris == null) return false;
+                if (tris.Length == 0) continue;
+
+                bool unlocked = sampler != null && sampler != tex && unlocker.IsUnlocked(sampler);
+                bool repeatU = sampler == null || (!unlocked && sampler.wrapModeU == TextureWrapMode.Repeat);
+                bool repeatV = sampler == null || (!unlocked && sampler.wrapModeV == TextureWrapMode.Repeat);
+                var u = reach.Range(tris, true);
+                var v = reach.Range(tris, false);
+                if ((repeatU && (u.lo < 0 || u.hi > 1)) || (repeatV && (v.lo < 0 || v.hi > 1))) return false;
+                // The replacement carries its own Clamp state, so only foreign Repeat samplers need a proof.
+                if (sampler != tex && (repeatU || repeatV))
+                {
+                    if (canUnlock) toUnlock.Add(sampler);
+                    else containedOnly = true;
+                }
+                reads.Add((tris, reach, repeatU, repeatV));
+            }
+            if (reads.Count == 0) return false;
+
+            var src = SourceMips.TryOpen(tex);
+            if (src == null) return false;
+            var l = src.layout;
+            var active = new List<uint[]>();
+            var contained = new List<uint[]>();
+            byte[] bg = null;
+            uint[] anchor = null;
+            for (int m = 0; m < tex.mipmapCount && m <= 6 && (l.W << m) * 4 <= Math.Min(tex.width, tex.height); m++)
+            {
+                int w = src.Width(m), h = src.Height(m);
+                var mask = new byte[w * h];
+                foreach (var (tris, reach, ru, rv) in reads)
+                    if (!MarkReachable(tris, reach, w, h, ru, rv, mask)) return false;
+                var bounds = new uint[4];
+                if (!TexelMath.TryGetMaskBounds(mask, w, h, bounds)) return false;
+                contained.Add(bounds);
+                if (containedOnly) continue;
+
+                var px = src.Decode(m);
+                if (px == null) return false;
+                if (bg == null)
+                {
+                    bg = TexelMath.DominantColor(px, mask);
+                    int first = Array.FindIndex(mask, b => b != 0);
+                    anchor = new[] { (uint)(first % w), (uint)(first / w), (uint)(first % w), (uint)(first / w) };
+                }
+                var bbox = new uint[4];
+                int rc = NativeBridge.FindReachableSparseBbox(px, w, h, mask, bg[0], bg[1], bg[2], bg[3], 0, bbox);
+                if (rc < 0) return false;
+                active.Add(rc == 1 ? bbox : null);
+            }
+            if (active.Count > 0 && active.TrueForAll(b => b == null)) active[0] = anchor;
+
+            bool BorderIsBackground(CropWindow c)
+            {
+                for (int m = 0; m <= c.keep; m++)
+                    if (!TexelMath.PerimeterEquals(
+                            src.Decode(m), src.Width(m), c.x >> m, c.y >> m, c.w >> m, c.h >> m, bg, c.w < tex.width, c.h < tex.height))
+                        return false;
+                return true;
+            }
+
+            bool hasContained = TryPlanWindow(contained, tex, l, 0, _ => true, out var win);
+            bool sparse = false;
+            if (!containedOnly && TryPlanWindow(active, tex, l, 1, BorderIsBackground, out var sparseWin)
+                && (!hasContained || (long)sparseWin.w * sparseWin.h < (long)win.w * win.h))
+            {
+                sparse = true;
+                foreach (var main in toUnlock) sparse &= unlocker.CanUnlock(main);
+                if (sparse) win = sparseWin;
+            }
+            if (!sparse && !hasContained) return false;
+
+            bool cropU = win.w < tex.width, cropV = win.h < tex.height;
+            var region = new List<BlockRegion> { new BlockRegion(win.x, win.y, 0, 0, win.w, win.h) };
+            if (!TryBlockTransplantRegions(
+                    src, region, win.w, win.h, cropU ? TextureWrapMode.Clamp : tex.wrapModeU, cropV ? TextureWrapMode.Clamp : tex.wrapModeV,
+                    $"_SparseCrop_{win.w}x{win.h}", out dst, out var stats, sparse ? bg : null, cropU, cropV, win.keep))
+                return false;
+            if (EstimateGpuTextureBytes(dst) >= EstimateGpuTextureBytes(tex))
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                return false;
+            }
+            if (sparse)
+            {
+                foreach (var main in toUnlock)
+                    if (!unlocker.TryCommit(main, edits)) { UnityEngine.Object.DestroyImmediate(dst); return false; }
+            }
+
+            double sx = (double)tex.width / win.w, sy = (double)tex.height / win.h;
+            double u0 = (double)win.x / tex.width, v0 = (double)win.y / tex.height;
+            foreach (var (mat, prop) in refs)
+            {
+                Vector2 sc = mat.GetTextureScale(prop), of = mat.GetTextureOffset(prop);
+                edits.Add(mat, prop, dst, new Vector4(
+                    (float)(sc.x * sx), (float)(sc.y * sy), (float)((of.x - u0) * sx), (float)((of.y - v0) * sy)));
+            }
+            detail = $"{(sparse ? "constant border" : "reachable window")}, {stats.Describe()}";
+            return true;
+        }
+
+        /// <summary>Drops top mips that bilinear sampling of a lower mip reproduces exactly.</summary>
+        internal static void PruneRedundantTopMips(
+            GameObject root, HashSet<string> matSwapAnimatedPaths, Dictionary<string, HashSet<string>> animatedMatPropsByPath)
+        {
+            var matAnimProps = BuildAnimatedPropsPerMaterial(root, animatedMatPropsByPath);
+            var scan = new TextureUsageScan(root, matSwapAnimatedPaths);
+            var edits = new MaterialEdits();
+            int pruned = 0;
+            long before = 0, after = 0;
+            foreach (var kv in scan.refs)
+            {
+                var tex = kv.Key;
+                try
+                {
+                    if (!TryFindRedundantTopMips(scan, tex, kv.Value, matAnimProps, out var src, out int drop)) continue;
+                    int start = src.offsets[drop];
+                    var raw = new byte[src.raw.Length - start];
+                    Buffer.BlockCopy(src.raw, start, raw, 0, raw.Length);
+                    var dst = CreateFromRaw(tex, tex.width >> drop, tex.height >> drop, tex.format, tex.mipmapCount - drop, raw,
+                        tex.wrapModeU, tex.wrapModeV, $"_MipDrop{drop}");
+                    foreach (var (mat, prop) in kv.Value) edits.Add(mat, prop, dst);
+                    pruned++;
+                    before += EstimateGpuTextureBytes(tex);
+                    after += EstimateGpuTextureBytes(dst);
+                    Debug.Log($"[ZeroLoss] Mip-drop '{tex.name}' {tex.width}x{tex.height} -> {dst.width}x{dst.height}");
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[ZeroLoss] Skipping mip-drop on '{tex?.name}': {ex.Message}");
+                }
+            }
+            edits.Apply(scan);
+            if (pruned > 0) Debug.Log($"[ZeroLoss] Mip-drop: {pruned} textures, {FormatMb(before)} -> {FormatMb(after)}");
+        }
+
+        private static bool TryFindRedundantTopMips(
+            TextureUsageScan scan, Texture2D tex, List<(Material mat, string prop)> refs,
+            Dictionary<Material, HashSet<string>> matAnimProps, out SourceMips src, out int drop)
+        {
+            src = null;
+            drop = 0;
+            if (tex.mipmapCount < 2 || !Mathf.IsPowerOfTwo(tex.width) || !Mathf.IsPowerOfTwo(tex.height)
+                || !TryGetBlockLayout(tex.format, out var l) || scan.AnySwapAnimated(refs))
+                return false;
+            int minSize = Math.Max(32, Math.Max(l.W, l.H));
+            if (Math.Min(tex.width, tex.height) >> 1 < minSize) return false;
+
+            var wraps = new HashSet<(bool u, bool v)>();
+            var reads = new List<(float[] tris, UvReach reach, bool repeatU, bool repeatV)>();
+            foreach (var (mat, prop) in refs)
+            {
+                // Unknown shaders may read _TexelSize or explicit LODs, which change with mip 0 dimensions.
+                if (!IsVerifiedUvRemapShader(mat) || prop == "_DitherTex" || GetFloatOr0(mat, prop + "IsMSDF") != 0f) return false;
+                if ((prop == "_MatCapTex" && IsAnimatedOrNonZero(mat, "_MatCapLod", matAnimProps))
+                    || (prop == "_MatCap2ndTex" && IsAnimatedOrNonZero(mat, "_MatCap2ndLod", matAnimProps)))
+                    return false;
+
+                if (!IsLilToon(mat))
+                {
+                    if (!AddWrap(tex, wraps)) return false;
+                    reads = null;
+                    continue;
+                }
+                if (!TryGetSamplerSource(mat, prop, tex, out var sampler, out _))
+                {
+                    // Unresolved sampler: the drop must hold under every address mode it could use.
+                    var main = mat.GetTexture("_MainTex") as Texture2D;
+                    var probe = new HashSet<(bool, bool)>();
+                    if (!AddWrap(tex, probe) || (main != null && !AddWrap(main, probe))) return false;
+                    foreach (bool u in new[] { false, true })
+                        foreach (bool v in new[] { false, true }) wraps.Add((u, v));
+                    reads = null;
+                    continue;
+                }
+                if (sampler == null) wraps.Add((true, true));
+                else if (!AddWrap(sampler, wraps)) return false;
+
+                var tris = reads == null ? null : scan.mats[mat].GetTriangleUvs();
+                if (tris == null || tris.Length == 0 || !TryGetUvReach(mat, prop, matAnimProps, out var reach)) reads = null;
+                else reads.Add((tris, reach, sampler == null || sampler.wrapModeU == TextureWrapMode.Repeat,
+                    sampler == null || sampler.wrapModeV == TextureWrapMode.Repeat));
+            }
+
+            src = SourceMips.TryOpen(tex);
+            if (src == null) return false;
+            var masks = new List<byte[]>();
+            // Equality of mips k and k-1 is implied by a valid drop of k, so the search can stop early.
+            for (int k = 1; k < tex.mipmapCount && Math.Min(tex.width, tex.height) >> k >= minSize; k++)
+            {
+                int wk = src.Width(k), hk = src.Height(k);
+                var lo = src.Decode(k);
+                if (lo == null) break;
+                masks.Add(BuildReachMask(reads, src.Width(k - 1), src.Height(k - 1)));
+                bool ok = true;
+                for (int m = k - 1; m >= 0 && ok; m--)
+                {
+                    int wm = src.Width(m), hm = src.Height(m);
+                    var hi = src.Decode(m);
+                    ok = hi != null;
+                    foreach (var (ru, rv) in wraps)
+                    {
+                        if (!ok) break;
+                        ok = NativeBridge.VerifyMipDropExact(hi, wm, hm, lo, wk, hk, masks[m], tex.isDataSRGB, ru, rv, 0, out _)
+                            && TexelMath.MipKinksMatch(hi, wm, hm, lo, wk, hk, masks[m], tex.isDataSRGB, ru, rv);
+                    }
+                }
+                if (!ok) break;
+                drop = k;
+            }
+            return drop > 0;
+        }
+
+        private static bool AddWrap(Texture2D sampler, HashSet<(bool u, bool v)> wraps)
+        {
+            if (sampler.filterMode == FilterMode.Point || !IsClampOrRepeat(sampler.wrapModeU) || !IsClampOrRepeat(sampler.wrapModeV)) return false;
+            wraps.Add((sampler.wrapModeU == TextureWrapMode.Repeat, sampler.wrapModeV == TextureWrapMode.Repeat));
+            return true;
+        }
+
+        private static byte[] BuildReachMask(List<(float[] tris, UvReach reach, bool repeatU, bool repeatV)> reads, int w, int h)
+        {
+            if (reads == null) return null;
+            var mask = new byte[w * h];
+            foreach (var (tris, reach, ru, rv) in reads)
+                if (!MarkReachable(tris, reach, w, h, ru, rv, mask)) return null;
+            return mask;
+        }
+
+        /// <summary>Rewrites fully opaque DXT5 textures as DXT1 with identical texels.</summary>
+        internal static void TranscodeOpaqueBc3ToBc1(GameObject root, HashSet<string> matSwapAnimatedPaths)
+        {
+            var scan = new TextureUsageScan(root, matSwapAnimatedPaths);
+            var edits = new MaterialEdits();
+            int converted = 0;
+            long before = 0, after = 0;
+            foreach (var kv in scan.refs)
+            {
+                var tex = kv.Key;
+                try
+                {
+                    if (tex.format != TextureFormat.DXT5 || GetTextureImporterType(tex) == TextureImporterType.NormalMap
+                        || scan.AnySwapAnimated(kv.Value) || kv.Value.Exists(r => IsNormalMapSlot(r.prop)))
+                        continue;
+                    var src = SourceMips.TryOpen(tex);
+                    if (src == null) continue;
+                    // BC3 mips concatenate at exactly twice their BC1 size, so the whole chain converts in one call.
+                    var bc1 = new byte[src.raw.Length / 2];
+                    if (!NativeBridge.TranscodeBc3ToBc1Exact(src.raw, src.raw.Length / 16, bc1)) continue;
+                    var dst = CreateFromRaw(tex, tex.width, tex.height, TextureFormat.DXT1, tex.mipmapCount, bc1,
+                        tex.wrapModeU, tex.wrapModeV, "_BC1");
+                    foreach (var (mat, prop) in kv.Value) edits.Add(mat, prop, dst);
+                    converted++;
+                    before += EstimateGpuTextureBytes(tex);
+                    after += EstimateGpuTextureBytes(dst);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[ZeroLoss] Skipping BC3 -> BC1 transcode on '{tex?.name}': {ex.Message}");
+                }
+            }
+            edits.Apply(scan);
+            if (converted > 0) Debug.Log($"[ZeroLoss] Opaque BC3 -> BC1: {converted} textures, {FormatMb(before)} -> {FormatMb(after)}");
+        }
+
+        private static bool IsNormalMapSlot(string prop)
+            => prop.IndexOf("Bump", StringComparison.OrdinalIgnoreCase) >= 0
+                || prop.IndexOf("Normal", StringComparison.OrdinalIgnoreCase) >= 0;
 
         /// <summary>
         /// Exact Bilinear-Reconstructible Half-Res Downscaler (Rust AVX2 SIMD):
@@ -3953,10 +4927,11 @@ namespace ZeroLoss.Editor
                             candidates.Add(t);
                             if (t.wrapModeU == TextureWrapMode.Repeat) texNeedsRepeatU.Add(t);
                             if (t.wrapModeV == TextureWrapMode.Repeat) texNeedsRepeatV.Add(t);
-                            if (mainTex != null && VerifiedSparseStProps.TryGetValue(pn, out var sk) && sk == LilSamplerKind.MainTex)
+                            if (isLil && LilTexReads.TryGetValue(pn, out var read) && read.sampler != LilSampler.Own)
                             {
-                                if (mainTex.wrapModeU == TextureWrapMode.Repeat) texNeedsRepeatU.Add(t);
-                                if (mainTex.wrapModeV == TextureWrapMode.Repeat) texNeedsRepeatV.Add(t);
+                                bool global = read.sampler == LilSampler.GlobalRepeat;
+                                if (global || (mainTex != null && mainTex.wrapModeU == TextureWrapMode.Repeat)) texNeedsRepeatU.Add(t);
+                                if (global || (mainTex != null && mainTex.wrapModeV == TextureWrapMode.Repeat)) texNeedsRepeatV.Add(t);
                             }
                         }
                     }
@@ -3984,8 +4959,8 @@ namespace ZeroLoss.Editor
                     bool wrapU = texNeedsRepeatU.Contains(t);
                     bool wrapV = texNeedsRepeatV.Contains(t);
 
-                    // Single-step exact verification (no multi-step composition drift).
-                    if (!NativeBridge.TryLosslessHalfResRgba8(bytes, t.width, t.height, maxErr: 1, wrapU, wrapV, out var halfBytes))
+                    // Single-step exact verification (strict 0-error, no multi-step composition drift).
+                    if (!NativeBridge.TryLosslessHalfResRgba8(bytes, t.width, t.height, maxErr: 0, wrapU, wrapV, out var halfBytes))
                         continue;
 
                     int curW = t.width / 2;

@@ -12,7 +12,7 @@ namespace ZeroLoss
     [AddComponentMenu("ZeroLoss/ZeroLoss Avatar Optimizer")]
     public sealed class ZeroLossOptimizer : MonoBehaviour, IEditorOnly, ISerializationCallbackReceiver
     {
-        private const int CurrentSchemaVersion = 1;
+        private const int CurrentSchemaVersion = 2;
 
         [SerializeField, HideInInspector]
         private int schemaVersion = CurrentSchemaVersion;
@@ -21,11 +21,14 @@ namespace ZeroLoss
         [Tooltip("Clear textures stuck in disabled shader features (e.g. _UseOutline=0, _BaseMap) or stale shader properties not animated by any clip.")]
         public bool stripUnusedMaterialTextures = true;
 
-        [Tooltip("Deduplicate byte-identical textures across materials, collapse solid single-color textures to 4x4, and compress forgotten uncompressed textures.")]
+        [Tooltip("Deduplicate byte-identical textures across materials, collapse solid single-color textures to 4x4, drop top mips that lower mips already reproduce, and convert opaque DXT5 to DXT1.")]
         public bool optimizeTexturesLossless = true;
 
         [Tooltip("Crop unused UV regions at 1:1 texel density (0.0 close-up visual diff, exact inverse ST for tiled detail maps).")]
         public bool cropUnusedTextureUvRegions = true;
+
+        [Tooltip("Optional near-lossless: compress uncompressed RGBA32/RGB24 textures to BC7/ASTC (disabled by default in Strict Zero-Loss mode).")]
+        public bool compressUncompressedTextures = false;
 
         [Header("Mesh, Bones & Memory (Zero Trade-Off)")]
         [Tooltip("Compact unused bones and bindposes on SkinnedMeshRenderers without changing mesh count or Performance Rank.")]
@@ -72,6 +75,12 @@ namespace ZeroLoss
                 releaseCpuReadWriteCopies = true;
                 pruneDeadConstraints = true;
                 schemaVersion = 1;
+            }
+            // Schema 1 always recompressed; upgraded components switch to strict zero-loss.
+            if (schemaVersion < 2)
+            {
+                compressUncompressedTextures = false;
+                schemaVersion = 2;
             }
         }
     }
