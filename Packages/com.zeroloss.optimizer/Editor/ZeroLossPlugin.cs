@@ -281,17 +281,47 @@ namespace ZeroLoss.Editor
                 || fmt == TextureFormat.RGFloat;
         }
 
-        private static bool CanSafelyCollapseUniform(Texture2D tex)
+        private static bool IsStandardColorFormat(TextureFormat fmt)
         {
-            if (tex == null || tex.width <= 4 && tex.height <= 4) return false;
-            if (IsHdrTextureFormat(tex.format)) return false;
+            switch (fmt)
+            {
+                case TextureFormat.RGBA32:
+                case TextureFormat.ARGB32:
+                case TextureFormat.RGB24:
+                case TextureFormat.BGRA32:
+                case TextureFormat.DXT1:
+                case TextureFormat.DXT1Crunched:
+                case TextureFormat.DXT5:
+                case TextureFormat.DXT5Crunched:
+                case TextureFormat.BC7:
+                case TextureFormat.ASTC_4x4:
+                case TextureFormat.ASTC_5x5:
+                case TextureFormat.ASTC_6x6:
+                case TextureFormat.ASTC_8x8:
+                case TextureFormat.ASTC_10x10:
+                case TextureFormat.ASTC_12x12:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static TextureImporterType GetTextureImporterType(Texture2D tex)
+        {
             string assetPath = AssetDatabase.GetAssetPath(tex);
             if (!string.IsNullOrEmpty(assetPath))
             {
                 var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
-                if (importer != null && importer.textureType != TextureImporterType.Default)
-                    return false;
+                if (importer != null) return importer.textureType;
             }
+            return TextureImporterType.Default;
+        }
+
+        private static bool CanSafelyCollapseUniform(Texture2D tex)
+        {
+            if (tex == null || (tex.width <= 4 && tex.height <= 4)) return false;
+            if (IsHdrTextureFormat(tex.format) || !IsStandardColorFormat(tex.format)) return false;
+            if (GetTextureImporterType(tex) != TextureImporterType.Default) return false;
             return true;
         }
 
@@ -325,9 +355,14 @@ namespace ZeroLoss.Editor
                 catch { return null; }
             }
 
-            // Headless -nographics cannot execute GPU Blit; safely skip non-readable textures there.
+            // Headless -nographics cannot execute GPU Blit, and reduced Editor Texture Quality
+            // (masterTextureLimit > 0) would sample lower mips instead of full-resolution mip 0.
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 return null;
+            #pragma warning disable CS0618
+            if (QualitySettings.masterTextureLimit > 0)
+                return null;
+            #pragma warning restore CS0618
 
             var rw = tex.isDataSRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear;
             var rt = RenderTexture.GetTemporary(tex.width, tex.height, 0, RenderTextureFormat.ARGB32, rw);
@@ -372,15 +407,17 @@ namespace ZeroLoss.Editor
             public int anisoLevel;
             public float mipBias;
             public TextureFormat format;
+            public TextureImporterType importerType;
             public ulong hash;
 
             public bool Equals(TexDedupKey o) =>
                 width == o.width && height == o.height && isSrgb == o.isSrgb && hasMipmaps == o.hasMipmaps
                 && wrapU == o.wrapU && wrapV == o.wrapV && filterMode == o.filterMode
-                && anisoLevel == o.anisoLevel && mipBias.Equals(o.mipBias) && format == o.format && hash == o.hash;
+                && anisoLevel == o.anisoLevel && mipBias.Equals(o.mipBias)
+                && format == o.format && importerType == o.importerType && hash == o.hash;
 
             public override bool Equals(object obj) => obj is TexDedupKey k && Equals(k);
-            public override int GetHashCode() => HashCode.Combine(width, height, isSrgb, wrapU, filterMode, format, hash);
+            public override int GetHashCode() => HashCode.Combine(width, height, isSrgb, wrapU, filterMode, format, importerType, hash);
         }
 
         private static void CountTextureCandidatesReadOnly(
@@ -422,7 +459,8 @@ namespace ZeroLoss.Editor
                             width = tex.width, height = tex.height, isSrgb = tex.isDataSRGB,
                             hasMipmaps = tex.mipmapCount > 1, wrapU = tex.wrapModeU, wrapV = tex.wrapModeV,
                             filterMode = tex.filterMode, anisoLevel = tex.anisoLevel, mipBias = tex.mipMapBias,
-                            format = tex.format, hash = NativeBridge.HashBytes(bytes)
+                            format = tex.format, importerType = GetTextureImporterType(tex),
+                            hash = NativeBridge.HashBytes(bytes)
                         };
                         if (buckets.TryGetValue(key, out var list))
                         {
@@ -453,7 +491,7 @@ namespace ZeroLoss.Editor
             var texReplacement = new Dictionary<Texture2D, Texture2D>();
             var analyzed = new HashSet<Texture2D>();
             var buckets = new Dictionary<TexDedupKey, List<(Texture2D tex, byte[] bytes)>>();
-            var solidCache = new Dictionary<(uint rgba, bool isSrgb, TextureWrapMode wu, TextureWrapMode wv, FilterMode fm), Texture2D>();
+            var solidCache = new Dictionary<(uint rgba, bool isSrgb, bool hasMip, TextureWrapMode wu, TextureWrapMode wv, FilterMode fm, int aniso, float mipBias), Texture2D>();
             var clonedMats = new Dictionary<Material, Material>();
 
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
@@ -501,7 +539,7 @@ namespace ZeroLoss.Editor
                                         && NativeBridge.IsUniformRgba8(bytes, tex.width * tex.height, solid))
                                     {
                                         uint packed = (uint)(solid[0] | (solid[1] << 8) | (solid[2] << 16) | (solid[3] << 24));
-                                        var skey = (packed, tex.isDataSRGB, tex.wrapModeU, tex.wrapModeV, tex.filterMode);
+                                        var skey = (packed, tex.isDataSRGB, tex.mipmapCount > 1, tex.wrapModeU, tex.wrapModeV, tex.filterMode, tex.anisoLevel, tex.mipMapBias);
                                         if (!solidCache.TryGetValue(skey, out var tiny))
                                         {
                                             tiny = new Texture2D(4, 4, TextureFormat.RGBA32, tex.mipmapCount > 1, !tex.isDataSRGB);
@@ -527,7 +565,8 @@ namespace ZeroLoss.Editor
                                             width = tex.width, height = tex.height, isSrgb = tex.isDataSRGB,
                                             hasMipmaps = tex.mipmapCount > 1, wrapU = tex.wrapModeU, wrapV = tex.wrapModeV,
                                             filterMode = tex.filterMode, anisoLevel = tex.anisoLevel, mipBias = tex.mipMapBias,
-                                            format = tex.format, hash = NativeBridge.HashBytes(bytes)
+                                            format = tex.format, importerType = GetTextureImporterType(tex),
+                                            hash = NativeBridge.HashBytes(bytes)
                                         };
                                         if (buckets.TryGetValue(key, out var list))
                                         {
@@ -557,16 +596,14 @@ namespace ZeroLoss.Editor
 
                         if (propSwaps.Count > 0)
                         {
-                            // Never mutate original Material assets on disk; instantiate a build-only clone.
-                            var matClone = AssetDatabase.Contains(origMat) ? UnityEngine.Object.Instantiate(origMat) : origMat;
+                            // Always instantiate a material clone so neither disk assets nor materials shared
+                            // with material-animated renderers are ever mutated in place.
+                            var matClone = UnityEngine.Object.Instantiate(origMat);
                             foreach (var (propName, rep) in propSwaps)
                                 matClone.SetTexture(propName, rep);
-                            if (matClone != origMat)
-                            {
-                                clonedMats[origMat] = matClone;
-                                newMats[mi] = matClone;
-                                rendererMatChanged = true;
-                            }
+                            clonedMats[origMat] = matClone;
+                            newMats[mi] = matClone;
+                            rendererMatChanged = true;
                         }
                     }
 
