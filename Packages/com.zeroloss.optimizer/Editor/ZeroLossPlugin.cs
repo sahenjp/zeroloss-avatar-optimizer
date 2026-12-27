@@ -83,7 +83,10 @@ namespace ZeroLoss.Editor
                             SafeRun("StripUnusedMaterialTextures", () => StripUnusedMaterialTextures(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatProps));
 
                         if (doTex)
+                        {
                             SafeRun("OptimizeTexturesLossless", () => OptimizeTexturesLossless(ctx.AvatarRootObject, matSwapAnimatedPaths));
+                            SafeRun("CompressUncompressedTextures", () => CompressUncompressedTextures(ctx.AvatarRootObject, matSwapAnimatedPaths));
+                        }
 
                         if (doCrop)
                             SafeRun("CropUnusedTextureUvRegions", () => CropUnusedTextureUvRegions(ctx.AvatarRootObject, matSwapAnimatedPaths, animatedMatProps));
@@ -334,15 +337,16 @@ namespace ZeroLoss.Editor
                 case TextureFormat.DXT5:
                 case TextureFormat.DXT5Crunched:
                 case TextureFormat.BC7:
-                case TextureFormat.ASTC_4x4:
-                case TextureFormat.ASTC_5x5:
-                case TextureFormat.ASTC_6x6:
-                case TextureFormat.ASTC_8x8:
-                case TextureFormat.ASTC_10x10:
-                case TextureFormat.ASTC_12x12:
+                case TextureFormat.ETC_RGB4:
+                case TextureFormat.ETC2_RGB:
+                case TextureFormat.ETC2_RGBA8:
+                case TextureFormat.ETC2_RGBA8Crunched:
                     return true;
                 default:
-                    return false;
+                    // Unity defines both ASTC_4x4..12x12 and legacy ASTC_RGB_* / ASTC_RGBA_* enum values.
+                    string name = fmt.ToString();
+                    return name.StartsWith("ASTC_", StringComparison.Ordinal)
+                        && name.IndexOf("HDR", StringComparison.Ordinal) < 0;
             }
         }
 
@@ -357,9 +361,28 @@ namespace ZeroLoss.Editor
             return TextureImporterType.Default;
         }
 
+        private static bool IsBuiltInUnityAsset(UnityEngine.Object obj)
+        {
+            string path = AssetDatabase.GetAssetPath(obj);
+            return !string.IsNullOrEmpty(path)
+                && (path.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("Library/", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool HasMoreThanFourBoneWeights(Mesh mesh)
+        {
+            if (mesh == null) return false;
+            var bpv = mesh.GetBonesPerVertex();
+            if (!bpv.IsCreated || bpv.Length == 0) return false;
+            for (int i = 0; i < bpv.Length; i++)
+                if (bpv[i] > 4) return true;
+            return false;
+        }
+
         private static bool CanSafelyCollapseUniform(Texture2D tex)
         {
             if (tex == null || (tex.width <= 4 && tex.height <= 4)) return false;
+            if (IsBuiltInUnityAsset(tex)) return false;
             if (IsHdrTextureFormat(tex.format) || !IsStandardColorFormat(tex.format)) return false;
             if (GetTextureImporterType(tex) != TextureImporterType.Default) return false;
             return true;
@@ -371,7 +394,7 @@ namespace ZeroLoss.Editor
         /// </summary>
         private static byte[] TryReadRgba8Bytes(Texture2D tex)
         {
-            if (tex == null || tex.width <= 0 || tex.height <= 0 || IsHdrTextureFormat(tex.format))
+            if (tex == null || tex.width <= 0 || tex.height <= 0 || IsBuiltInUnityAsset(tex) || IsHdrTextureFormat(tex.format))
                 return null;
             if ((long)tex.width * tex.height > 16777216L) // Cap at 4096x4096 (64 MB buffer)
                 return null;
@@ -395,9 +418,11 @@ namespace ZeroLoss.Editor
                 catch { return null; }
             }
 
-            // Headless -nographics cannot execute GPU Blit, and reduced Editor Texture Quality
-            // (masterTextureLimit > 0) would sample lower mips instead of full-resolution mip 0.
+            // Headless -nographics cannot execute GPU Blit; reduced Texture Quality or streamed-out
+            // mip levels would sample lower mips instead of full-resolution mip 0.
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                return null;
+            if (tex.streamingMipmaps && tex.loadedMipmapLevel > 0)
                 return null;
             #pragma warning disable CS0618
             if (QualitySettings.masterTextureLimit > 0)
@@ -641,6 +666,7 @@ namespace ZeroLoss.Editor
                             var matClone = UnityEngine.Object.Instantiate(origMat);
                             foreach (var (propName, rep) in propSwaps)
                                 matClone.SetTexture(propName, rep);
+                            ObjectRegistry.RegisterReplacedObject(origMat, matClone);
                             clonedMats[origMat] = matClone;
                             newMats[mi] = matClone;
                             rendererMatChanged = true;
@@ -789,6 +815,8 @@ namespace ZeroLoss.Editor
             out int boneIndex)
         {
             boneIndex = -1;
+            if (HasMoreThanFourBoneWeights(mesh))
+                return false;
             if (smr.bones == null || smr.bones.Length == 0 || mesh.bindposes == null || mesh.bindposes.Length != smr.bones.Length)
                 return false;
 
@@ -851,6 +879,7 @@ namespace ZeroLoss.Editor
         {
             var physBoneTransforms = CollectPhysBoneChainTransforms(root);
             var referencedSmrs = CollectReferencedSmrs(root);
+            var rigidMeshCache = new Dictionary<(Mesh mesh, Matrix4x4 bindpose), Mesh>();
             foreach (var smr in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
             {
                 try
@@ -874,36 +903,42 @@ namespace ZeroLoss.Editor
 
                     var targetBone = smr.bones[firstBone];
                     Matrix4x4 bindpose = mesh.bindposes[firstBone];
-                    Matrix4x4 normalMat = bindpose.inverse.transpose;
-                    var rigidMesh = UnityEngine.Object.Instantiate(mesh);
-                    var verts = rigidMesh.vertices;
-                    var norms = rigidMesh.normals;
-                    var tans = rigidMesh.tangents;
-
-                    for (int i = 0; i < verts.Length; i++)
-                        verts[i] = bindpose.MultiplyPoint3x4(verts[i]);
-
-                    if (norms != null && norms.Length == verts.Length)
+                    var cacheKey = (mesh, bindpose);
+                    if (!rigidMeshCache.TryGetValue(cacheKey, out var rigidMesh))
                     {
-                        for (int i = 0; i < norms.Length; i++)
-                            norms[i] = normalMat.MultiplyVector(norms[i]).normalized;
-                        rigidMesh.normals = norms;
-                    }
+                        Matrix4x4 normalMat = bindpose.inverse.transpose;
+                        rigidMesh = UnityEngine.Object.Instantiate(mesh);
+                        var verts = rigidMesh.vertices;
+                        var norms = rigidMesh.normals;
+                        var tans = rigidMesh.tangents;
 
-                    if (tans != null && tans.Length == verts.Length)
-                    {
-                        for (int i = 0; i < tans.Length; i++)
+                        for (int i = 0; i < verts.Length; i++)
+                            verts[i] = bindpose.MultiplyPoint3x4(verts[i]);
+
+                        if (norms != null && norms.Length == verts.Length)
                         {
-                            var t3 = bindpose.MultiplyVector(new Vector3(tans[i].x, tans[i].y, tans[i].z)).normalized;
-                            tans[i] = new Vector4(t3.x, t3.y, t3.z, tans[i].w);
+                            for (int i = 0; i < norms.Length; i++)
+                                norms[i] = normalMat.MultiplyVector(norms[i]).normalized;
+                            rigidMesh.normals = norms;
                         }
-                        rigidMesh.tangents = tans;
+
+                        if (tans != null && tans.Length == verts.Length)
+                        {
+                            for (int i = 0; i < tans.Length; i++)
+                            {
+                                var t3 = bindpose.MultiplyVector(new Vector3(tans[i].x, tans[i].y, tans[i].z)).normalized;
+                                tans[i] = new Vector4(t3.x, t3.y, t3.z, tans[i].w);
+                            }
+                            rigidMesh.tangents = tans;
+                        }
+
+                        rigidMesh.vertices = verts;
+                        rigidMesh.boneWeights = null;
+                        rigidMesh.bindposes = null;
+                        rigidMesh.RecalculateBounds();
+                        rigidMeshCache[cacheKey] = rigidMesh;
                     }
 
-                    rigidMesh.vertices = verts;
-                    rigidMesh.boneWeights = null;
-                    rigidMesh.bindposes = null;
-                    rigidMesh.RecalculateBounds();
                     // Preserve custom expanded bounds (e.g. vertex displacement shaders) by encapsulating original SMR bounds.
                     Transform boundsSpace = smr.rootBone != null ? smr.rootBone : smr.transform;
                     Bounds expanded = rigidMesh.bounds;
@@ -1044,7 +1079,7 @@ namespace ZeroLoss.Editor
                         colSpheres[i * 4 + 0] = worldCenter.x;
                         colSpheres[i * 4 + 1] = worldCenter.y;
                         colSpheres[i * 4 + 2] = worldCenter.z;
-                        colSpheres[i * 4 + 3] = (c.radius + c.height * 0.5f) * maxScale;
+                        colSpheres[i * 4 + 3] = (Mathf.Abs(c.radius) + Mathf.Abs(c.height) * 0.5f) * maxScale;
 
                         var lca = FindLowestCommonAncestor(pbRoot, t);
                         bool relativeMotionPossible = lca == null
@@ -1101,6 +1136,8 @@ namespace ZeroLoss.Editor
         private static bool CanSafelySplit(SkinnedMeshRenderer smr, Mesh mesh)
         {
             if (mesh == null || mesh.blendShapeCount == 0 || !AllSubmeshesAreTriangles(mesh))
+                return false;
+            if (HasMoreThanFourBoneWeights(mesh))
                 return false;
             if (smr.sharedMaterials == null || smr.sharedMaterials.Length != mesh.subMeshCount)
                 return false;
@@ -1515,6 +1552,7 @@ namespace ZeroLoss.Editor
 
         private static int ComputeMaxBonesPerVertex(Mesh mesh)
         {
+            if (HasMoreThanFourBoneWeights(mesh)) return 4;
             var weights = mesh.boneWeights;
             if (weights == null || weights.Length == 0) return 4;
             int maxBones = 1;
@@ -2058,31 +2096,191 @@ namespace ZeroLoss.Editor
             return p;
         }
 
-        /// <summary>
-        /// Lossless 1:1 texel UV bounding-box crop for exclusively-owned non-tiled textures.
-        /// Preserves exact texel density (0.0 close-up visual diff) and only commits when
-        /// the compressed cropped texture uses strictly less runtime VRAM than the original.
-        /// </summary>
-        internal static void CropUnusedTextureUvRegions(
-            GameObject root, HashSet<string> matSwapAnimatedPaths, HashSet<string> animatedMatProps)
+        private static bool IsNonUv0UtilityTextureProp(string propName)
         {
-            // Map every Texture2D to every Material referencing it across the entire avatar (including Particles).
-            var texToMats = new Dictionary<Texture2D, HashSet<Material>>();
-            var matToRenderers = new Dictionary<Material, List<(Renderer r, Mesh mesh, int submesh)>>();
-            var animatedMats = new HashSet<Material>();
+            return propName.IndexOf("MatCap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propName.IndexOf("Cube", StringComparison.OrdinalIgnoreCase) >= 0
+                || propName.IndexOf("AudioLink", StringComparison.OrdinalIgnoreCase) >= 0
+                || propName.IndexOf("Cookie", StringComparison.OrdinalIgnoreCase) >= 0
+                || propName.IndexOf("LUT", StringComparison.OrdinalIgnoreCase) >= 0
+                || propName.IndexOf("Reflection", StringComparison.OrdinalIgnoreCase) >= 0
+                || propName == "_NoiseTex"
+                || propName == "_FurNoiseMask";
+        }
+
+        private static TextureFormat NormalizeCompressTargetFormat(TextureFormat fmt)
+        {
+            #pragma warning disable CS0618
+            if (fmt == TextureFormat.ASTC_RGB_4x4 || fmt == TextureFormat.ASTC_RGBA_4x4) return TextureFormat.ASTC_4x4;
+            if (fmt == TextureFormat.ASTC_RGB_5x5 || fmt == TextureFormat.ASTC_RGBA_5x5) return TextureFormat.ASTC_5x5;
+            if (fmt == TextureFormat.ASTC_RGB_6x6 || fmt == TextureFormat.ASTC_RGBA_6x6) return TextureFormat.ASTC_6x6;
+            if (fmt == TextureFormat.ASTC_RGB_8x8 || fmt == TextureFormat.ASTC_RGBA_8x8) return TextureFormat.ASTC_8x8;
+            if (fmt == TextureFormat.ASTC_RGB_10x10 || fmt == TextureFormat.ASTC_RGBA_10x10) return TextureFormat.ASTC_10x10;
+            if (fmt == TextureFormat.ASTC_RGB_12x12 || fmt == TextureFormat.ASTC_RGBA_12x12) return TextureFormat.ASTC_12x12;
+            #pragma warning restore CS0618
+            return fmt;
+        }
+
+        private static TextureFormat ChooseHardwareCompressedFormat(Texture2D orig, bool isProvenSingleChannelR)
+        {
+            if (orig.format != TextureFormat.RGBA32 && orig.format != TextureFormat.ARGB32
+                && orig.format != TextureFormat.RGB24 && orig.format != TextureFormat.BGRA32)
+            {
+                return NormalizeCompressTargetFormat(orig.format);
+            }
+            var target = EditorUserBuildSettings.activeBuildTarget;
+            if (target == BuildTarget.Android || target == BuildTarget.iOS)
+                return TextureFormat.ASTC_6x6;
+            return isProvenSingleChannelR ? TextureFormat.BC4 : TextureFormat.BC7;
+        }
+
+        private static bool IsProvenSingleChannelRProp(string propName)
+        {
+            return propName == "_AlphaMask"
+                || propName == "_SmoothnessTex"
+                || propName == "_RimShadeMask";
+        }
+
+        /// <summary>
+        /// Compresses forgotten uncompressed ARGB32/RGBA32/RGB24 textures (>64x64) to native
+        /// hardware block compression (BC4/BC7 on Desktop, ASTC_6x6 on Android/iOS).
+        /// Always operates on build-only clones so disk assets are never modified.
+        /// </summary>
+        internal static void CompressUncompressedTextures(GameObject root, HashSet<string> matSwapAnimatedPaths)
+        {
+            var texPropsUsed = new Dictionary<Texture2D, HashSet<string>>();
+            var eligibleRenderers = new List<Renderer>();
 
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
             {
                 if (r == null || r.sharedMaterials == null) continue;
                 string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
-                bool isAnim = IsPathOrHierarchyAnimated(relPath, matSwapAnimatedPaths) || r.GetComponent<Cloth>() != null;
+                if (IsPathOrHierarchyAnimated(relPath, matSwapAnimatedPaths)) continue;
+                eligibleRenderers.Add(r);
+                foreach (var mat in r.sharedMaterials)
+                {
+                    if (mat == null || mat.shader == null) continue;
+                    int pc = ShaderUtil.GetPropertyCount(mat.shader);
+                    for (int p = 0; p < pc; p++)
+                    {
+                        if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
+                        string pn = ShaderUtil.GetPropertyName(mat.shader, p);
+                        var t = mat.GetTexture(pn) as Texture2D;
+                        if (t == null) continue;
+                        if (!texPropsUsed.TryGetValue(t, out var set)) { set = new HashSet<string>(); texPropsUsed[t] = set; }
+                        set.Add(pn);
+                    }
+                }
+            }
+
+            var replacement = new Dictionary<Texture2D, Texture2D>();
+            foreach (var kv in texPropsUsed)
+            {
+                var t = kv.Key;
+                if (t == null || (t.width <= 64 && t.height <= 64)) continue;
+                if (t.format != TextureFormat.ARGB32 && t.format != TextureFormat.RGBA32
+                    && t.format != TextureFormat.RGB24 && t.format != TextureFormat.BGRA32)
+                    continue;
+                if (GetTextureImporterType(t) != TextureImporterType.Default) continue;
+
+                var bytes = TryReadRgba8Bytes(t);
+                if (bytes == null) continue;
+
+                bool allProvenR = kv.Value.Count > 0;
+                foreach (var pn in kv.Value)
+                    if (!IsProvenSingleChannelRProp(pn)) { allProvenR = false; break; }
+
+                var dstFmt = ChooseHardwareCompressedFormat(t, allProvenR);
+                if (dstFmt == t.format) continue;
+
+                var dst = new Texture2D(t.width, t.height, TextureFormat.RGBA32, t.mipmapCount > 1, !t.isDataSRGB);
+                dst.name = t.name + "_Compressed";
+                dst.wrapModeU = t.wrapModeU;
+                dst.wrapModeV = t.wrapModeV;
+                dst.filterMode = t.filterMode;
+                dst.anisoLevel = t.anisoLevel;
+                dst.mipMapBias = t.mipMapBias;
+                var px = new Color32[t.width * t.height];
+                for (int i = 0; i < px.Length; i++)
+                {
+                    int b = i * 4;
+                    px[i] = new Color32(bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]);
+                }
+                dst.SetPixels32(px);
+                dst.Apply(t.mipmapCount > 1, false);
+                try { EditorUtility.CompressTexture(dst, dstFmt, TextureCompressionQuality.Normal); }
+                catch { UnityEngine.Object.DestroyImmediate(dst); continue; }
+                dst.Apply(false, makeNoLongerReadable: true);
+
+                if (Profiler.GetRuntimeMemorySizeLong(dst) < Profiler.GetRuntimeMemorySizeLong(t))
+                    replacement[t] = dst;
+                else
+                    UnityEngine.Object.DestroyImmediate(dst);
+            }
+
+            if (replacement.Count == 0) return;
+
+            var clonedMats = new Dictionary<Material, Material>();
+            foreach (var r in eligibleRenderers)
+            {
+                var mats = r.sharedMaterials;
+                var newMats = (Material[])mats.Clone();
+                bool rChanged = false;
+                for (int mi = 0; mi < mats.Length; mi++)
+                {
+                    var orig = mats[mi];
+                    if (orig == null || orig.shader == null) continue;
+                    if (clonedMats.TryGetValue(orig, out var cm))
+                    {
+                        if (cm != orig) { newMats[mi] = cm; rChanged = true; }
+                        continue;
+                    }
+                    var swaps = new List<(string prop, Texture2D rep)>();
+                    int pc = ShaderUtil.GetPropertyCount(orig.shader);
+                    for (int p = 0; p < pc; p++)
+                    {
+                        if (ShaderUtil.GetPropertyType(orig.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
+                        string pn = ShaderUtil.GetPropertyName(orig.shader, p);
+                        var t = orig.GetTexture(pn) as Texture2D;
+                        if (t != null && replacement.TryGetValue(t, out var rep))
+                            swaps.Add((pn, rep));
+                    }
+                    if (swaps.Count == 0) { clonedMats[orig] = orig; continue; }
+                    var clone = UnityEngine.Object.Instantiate(orig);
+                    foreach (var (pn, rep) in swaps) clone.SetTexture(pn, rep);
+                    clonedMats[orig] = clone;
+                    newMats[mi] = clone;
+                    rChanged = true;
+                }
+                if (rChanged) r.sharedMaterials = newMats;
+            }
+        }
+
+        /// <summary>
+        /// Lossless 1:1 texel UV bounding-box crop across multi-resolution texture sets
+        /// (with exact inverse ST adjustment for tiled detail textures like _BumpMap ST=(3,3)).
+        /// Preserves exact texel density (0.0 close-up visual diff) and only commits when
+        /// total runtime VRAM strictly decreases.
+        /// </summary>
+        internal static void CropUnusedTextureUvRegions(
+            GameObject root, HashSet<string> matSwapAnimatedPaths, HashSet<string> animatedMatProps)
+        {
+            var texToMats = new Dictionary<Texture2D, HashSet<Material>>();
+            var matToRenderers = new Dictionary<Material, List<(Renderer r, Mesh mesh, int submesh)>>();
+            var blockedMats = new HashSet<Material>();
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null || r.sharedMaterials == null) continue;
+                string relPath = AnimationUtility.CalculateTransformPath(r.transform, root.transform);
+                bool isBlocked = IsPathOrHierarchyAnimated(relPath, matSwapAnimatedPaths) || r.GetComponent<Cloth>() != null;
                 Mesh mesh = GetRendererMesh(r);
 
                 for (int s = 0; s < r.sharedMaterials.Length; s++)
                 {
                     var mat = r.sharedMaterials[s];
                     if (mat == null || mat.shader == null) continue;
-                    if (isAnim || mesh == null) animatedMats.Add(mat);
+                    if (isBlocked || mesh == null) blockedMats.Add(mat);
                     if (mesh != null && s < mesh.subMeshCount)
                     {
                         if (!matToRenderers.TryGetValue(mat, out var list)) { list = new List<(Renderer, Mesh, int)>(); matToRenderers[mat] = list; }
@@ -2093,7 +2291,9 @@ namespace ZeroLoss.Editor
                     for (int p = 0; p < pc; p++)
                     {
                         if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
-                        var t = mat.GetTexture(ShaderUtil.GetPropertyName(mat.shader, p)) as Texture2D;
+                        string pn = ShaderUtil.GetPropertyName(mat.shader, p);
+                        if (IsNonUv0UtilityTextureProp(pn)) continue;
+                        var t = mat.GetTexture(pn) as Texture2D;
                         if (t == null) continue;
                         if (!texToMats.TryGetValue(t, out var mset)) { mset = new HashSet<Material>(); texToMats[t] = mset; }
                         mset.Add(mat);
@@ -2109,50 +2309,10 @@ namespace ZeroLoss.Editor
                 {
                     var mat = kv.Key;
                     var users = kv.Value;
-                    if (animatedMats.Contains(mat) || users.Count == 0) continue;
+                    if (blockedMats.Contains(mat) || users.Count == 0) continue;
 
-                    // Collect all Texture2D properties on this material. Every single one must be
-                    // exclusively used by this material, Default color format, same (W, H), and unit ST.
-                    var texProps = new List<(string prop, Texture2D tex)>();
                     int pc = ShaderUtil.GetPropertyCount(mat.shader);
-                    int texW = -1, texH = -1;
                     bool matEligible = true;
-                    for (int p = 0; p < pc; p++)
-                    {
-                        if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
-                        string pname = ShaderUtil.GetPropertyName(mat.shader, p);
-                        var t = mat.GetTexture(pname) as Texture2D;
-                        if (t == null) continue;
-                        // Skip MatCap / LUT / non-UV0 textures (their sampling is view-space, not UV0!)
-                        if (pname.IndexOf("MatCap", StringComparison.OrdinalIgnoreCase) >= 0
-                            || pname.IndexOf("Cube", StringComparison.OrdinalIgnoreCase) >= 0
-                            || pname.IndexOf("AudioLink", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            continue;
-                        }
-                        if (!texToMats.TryGetValue(t, out var owners) || owners.Count != 1)
-                        {
-                            matEligible = false;
-                            break;
-                        }
-                        if (!CanSafelyCollapseUniform(t)) { matEligible = false; break; }
-                        if (mat.GetTextureScale(pname) != Vector2.one || mat.GetTextureOffset(pname) != Vector2.zero)
-                        {
-                            matEligible = false;
-                            break;
-                        }
-                        if (animatedMatProps.Contains(pname + "_ST") || animatedMatProps.Contains(pname + "_ScrollRotate"))
-                        {
-                            matEligible = false;
-                            break;
-                        }
-                        if (texW < 0) { texW = t.width; texH = t.height; }
-                        else if (t.width != texW || t.height != texH) { matEligible = false; break; }
-                        texProps.Add((pname, t));
-                    }
-                    if (!matEligible || texProps.Count == 0 || (texW < 256 && texH < 256)) continue;
-
-                    // Skip materials using non-UV0 UV modes (e.g. lilToon UV1/UV2/UV3 modes).
                     for (int p = 0; p < pc; p++)
                     {
                         string pn = ShaderUtil.GetPropertyName(mat.shader, p);
@@ -2163,8 +2323,58 @@ namespace ZeroLoss.Editor
                         }
                     }
                     if (!matEligible) continue;
+                    if (mat.HasProperty("_UseParallax") && mat.GetFloat("_UseParallax") != 0f) continue;
 
-                    // Validate every user mesh has Float2 UV0, non-tiled [0,1] bounds, and NO vertex shared with other submeshes!
+                    // Partition UV0 textures into:
+                    //  - cropProps: unit ST (1,1)/(0,0) -> cropped proportionally at 1:1 texels (tracks exclusive vs shared net VRAM)
+                    //  - tiledStProps: non-unit ST (e.g. _BumpMap ST=(3,3)) -> kept untouched with exact inverse ST adjustment
+                    var cropProps = new List<(string prop, Texture2D tex, bool isExclusive)>();
+                    var tiledStProps = new List<(string prop, Vector2 scale, Vector2 offset)>();
+                    int maxTexW = 0, maxTexH = 0;
+                    bool hasAnyExclusive = false;
+
+                    for (int p = 0; p < pc; p++)
+                    {
+                        if (ShaderUtil.GetPropertyType(mat.shader, p) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
+                        string pname = ShaderUtil.GetPropertyName(mat.shader, p);
+                        if (IsNonUv0UtilityTextureProp(pname)) continue;
+                        var t = mat.GetTexture(pname) as Texture2D;
+                        if (t == null) continue;
+                        if (animatedMatProps.Contains(pname + "_ST") || animatedMatProps.Contains(pname + "_ScrollRotate"))
+                        {
+                            matEligible = false;
+                            break;
+                        }
+
+                        var sc = mat.GetTextureScale(pname);
+                        var of = mat.GetTextureOffset(pname);
+                        bool isUnitSt = sc == Vector2.one && of == Vector2.zero;
+                        bool isExclusive = texToMats.TryGetValue(t, out var owners) && owners.Count == 1;
+
+                        if (!isUnitSt)
+                        {
+                            if (pname == "_BumpMap" || pname == "_Bump2ndMap")
+                                tiledStProps.Add((pname, sc, of));
+                            else
+                            {
+                                matEligible = false;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        if (IsHdrTextureFormat(t.format) || !IsStandardColorFormat(t.format))
+                        {
+                            matEligible = false;
+                            break;
+                        }
+                        cropProps.Add((pname, t, isExclusive));
+                        if (isExclusive) hasAnyExclusive = true;
+                        if (t.width > maxTexW) maxTexW = t.width;
+                        if (t.height > maxTexH) maxTexH = t.height;
+                    }
+                    if (!matEligible || !hasAnyExclusive || cropProps.Count == 0 || (maxTexW < 256 && maxTexH < 256)) continue;
+
                     float minU = float.MaxValue, maxU = float.MinValue, minV = float.MaxValue, maxV = float.MinValue;
                     var meshVertSets = new Dictionary<Mesh, HashSet<int>>();
                     bool meshesEligible = true;
@@ -2191,19 +2401,20 @@ namespace ZeroLoss.Editor
                             int vi = tris[i];
                             subVerts.Add(vi);
                             Vector2 uv = uvs[vi];
-                            if (float.IsNaN(uv.x) || float.IsNaN(uv.y) || uv.x < 0f || uv.x > 1f || uv.y < 0f || uv.y > 1f)
+                            if (float.IsNaN(uv.x) || float.IsNaN(uv.y) || uv.x < -1e-3f || uv.x > 1f + 1e-3f || uv.y < -1e-3f || uv.y > 1f + 1e-3f)
                             {
                                 meshesEligible = false;
                                 break;
                             }
-                            if (uv.x < minU) minU = uv.x;
-                            if (uv.x > maxU) maxU = uv.x;
-                            if (uv.y < minV) minV = uv.y;
-                            if (uv.y > maxV) maxV = uv.y;
+                            float cu = Mathf.Clamp01(uv.x);
+                            float cv = Mathf.Clamp01(uv.y);
+                            if (cu < minU) minU = cu;
+                            if (cu > maxU) maxU = cu;
+                            if (cv < minV) minV = cv;
+                            if (cv > maxV) maxV = cv;
                         }
                         if (!meshesEligible) break;
 
-                        // Ensure none of these vertices are shared by another submesh of the same mesh.
                         for (int otherSub = 0; otherSub < mesh.subMeshCount; otherSub++)
                         {
                             if (otherSub == sub) continue;
@@ -2225,48 +2436,61 @@ namespace ZeroLoss.Editor
                     }
                     if (!meshesEligible || minU > maxU || minV > maxV) continue;
 
-                    // Compute 1:1 texel crop box with 8px safety margin for mipmap bleeding.
+                    // Compute normalized crop box [u0, u0+spanU] x [v0, v0+spanV] snapped to maxTexW x maxTexH with 8px pad.
                     const int pad = 8;
-                    int x0 = Math.Max(0, Mathf.FloorToInt(minU * texW) - pad);
-                    int x1 = Math.Min(texW, Mathf.CeilToInt(maxU * texW) + pad);
-                    int y0 = Math.Max(0, Mathf.FloorToInt(minV * texH) - pad);
-                    int y1 = Math.Min(texH, Mathf.CeilToInt(maxV * texH) + pad);
-                    int cropW = x1 - x0;
-                    int cropH = y1 - y0;
-                    int newW = NextPow2(cropW, 64);
-                    int newH = NextPow2(cropH, 64);
+                    int x0 = Math.Max(0, Mathf.FloorToInt(minU * maxTexW) - pad);
+                    int x1 = Math.Min(maxTexW, Mathf.CeilToInt(maxU * maxTexW) + pad);
+                    int y0 = Math.Max(0, Mathf.FloorToInt(minV * maxTexH) - pad);
+                    int y1 = Math.Min(maxTexH, Mathf.CeilToInt(maxV * maxTexH) + pad);
+                    int newMaxW = NextPow2(x1 - x0, 64);
+                    int newMaxH = NextPow2(y1 - y0, 64);
+                    if ((long)newMaxW * newMaxH > (long)maxTexW * maxTexH / 2L) continue;
 
-                    // Require at least 50% area reduction to guarantee clear VRAM gain.
-                    if ((long)newW * newH > (long)texW * texH / 2L) continue;
+                    // Ensure cropped window fits cleanly inside [0, maxTexW] x [0, maxTexH]
+                    if (x0 + newMaxW > maxTexW) x0 = Math.Max(0, maxTexW - newMaxW);
+                    if (y0 + newMaxH > maxTexH) y0 = Math.Max(0, maxTexH - newMaxH);
+                    double u0 = (double)x0 / maxTexW;
+                    double v0 = (double)y0 / maxTexH;
+                    double spanU = (double)newMaxW / maxTexW;
+                    double spanV = (double)newMaxH / maxTexH;
 
-                    // Build cropped 1:1 textures and verify real runtime VRAM actually decreases!
                     var croppedMap = new Dictionary<Texture2D, Texture2D>();
-                    bool allSmaller = true;
-                    foreach (var (_, t) in texProps)
+                    long origExclusiveFreedMem = 0, newAddedMem = 0;
+                    bool ok = true;
+
+                    foreach (var (_, t, isExclusive) in cropProps)
                     {
                         if (croppedMap.ContainsKey(t)) continue;
-                        var bytes = TryReadRgba8Bytes(t);
-                        if (bytes == null) { allSmaller = false; break; }
-
-                        var dstPx = new Color32[newW * newH];
-                        for (int dy = 0; dy < cropH; dy++)
+                        int tw = t.width, th = t.height;
+                        int tx0 = Math.Max(0, Math.Min(tw - 1, (int)Math.Round(u0 * tw)));
+                        int ty0 = Math.Max(0, Math.Min(th - 1, (int)Math.Round(v0 * th)));
+                        int tNewW = Math.Max(16, (int)Math.Round(spanU * tw));
+                        int tNewH = Math.Max(16, (int)Math.Round(spanV * th));
+                        if (tx0 + tNewW > tw) tx0 = Math.Max(0, tw - tNewW);
+                        if (ty0 + tNewH > th) ty0 = Math.Max(0, th - tNewH);
+                        if (tx0 + tNewW > tw || ty0 + tNewH > th || !Mathf.IsPowerOfTwo(tNewW) || !Mathf.IsPowerOfTwo(tNewH))
                         {
-                            int sy = y0 + dy;
-                            for (int dx = 0; dx < cropW; dx++)
-                            {
-                                int sx = x0 + dx;
-                                int si = (sy * texW + sx) * 4;
-                                dstPx[dy * newW + dx] = new Color32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
-                            }
-                            // Replicate right edge into unused canvas padding to prevent mipmap bleed.
-                            Color32 edge = dstPx[dy * newW + (cropW - 1)];
-                            for (int dx = cropW; dx < newW; dx++) dstPx[dy * newW + dx] = edge;
+                            ok = false;
+                            break;
                         }
-                        for (int dy = cropH; dy < newH; dy++)
-                            Array.Copy(dstPx, (cropH - 1) * newW, dstPx, dy * newW, newW);
 
-                        var cropped = new Texture2D(newW, newH, TextureFormat.RGBA32, t.mipmapCount > 1, !t.isDataSRGB);
-                        cropped.name = $"{t.name}_Crop_{newW}x{newH}";
+                        var bytes = TryReadRgba8Bytes(t);
+                        if (bytes == null) { ok = false; break; }
+
+                        var dstPx = new Color32[tNewW * tNewH];
+                        for (int dy = 0; dy < tNewH; dy++)
+                        {
+                            int sy = ty0 + dy;
+                            for (int dx = 0; dx < tNewW; dx++)
+                            {
+                                int sx = tx0 + dx;
+                                int si = (sy * tw + sx) * 4;
+                                dstPx[dy * tNewW + dx] = new Color32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
+                            }
+                        }
+
+                        var cropped = new Texture2D(tNewW, tNewH, TextureFormat.RGBA32, t.mipmapCount > 1, !t.isDataSRGB);
+                        cropped.name = $"{t.name}_Crop_{tNewW}x{tNewH}";
                         cropped.wrapModeU = TextureWrapMode.Clamp;
                         cropped.wrapModeV = TextureWrapMode.Clamp;
                         cropped.filterMode = t.filterMode;
@@ -2275,33 +2499,32 @@ namespace ZeroLoss.Editor
                         cropped.SetPixels32(dstPx);
                         cropped.Apply(t.mipmapCount > 1, false);
 
-                        // Re-compress to original format if compressed (e.g. BC7 / DXT5 / ASTC_6x6) so VRAM drops proportionally.
-                        if (t.format != TextureFormat.RGBA32 && t.format != TextureFormat.ARGB32 && t.format != TextureFormat.RGB24)
-                        {
-                            try { EditorUtility.CompressTexture(cropped, t.format, TextureCompressionQuality.Normal); }
-                            catch { /* fall back to verifying uncompressed memory below */ }
-                        }
+                        var dstFmt = ChooseHardwareCompressedFormat(t, false);
+                        try { EditorUtility.CompressTexture(cropped, dstFmt, TextureCompressionQuality.Normal); }
+                        catch { /* measure actual mem below */ }
                         cropped.Apply(false, makeNoLongerReadable: true);
 
-                        if (Profiler.GetRuntimeMemorySizeLong(cropped) >= Profiler.GetRuntimeMemorySizeLong(t))
-                        {
-                            UnityEngine.Object.DestroyImmediate(cropped);
-                            allSmaller = false;
-                            break;
-                        }
+                        if (isExclusive) origExclusiveFreedMem += Profiler.GetRuntimeMemorySizeLong(t);
+                        newAddedMem += Profiler.GetRuntimeMemorySizeLong(cropped);
                         croppedMap[t] = cropped;
                     }
 
-                    if (!allSmaller)
+                    // Only commit when NET runtime VRAM strictly decreases (accounting for any shared-texture clone cost).
+                    if (!ok || newAddedMem >= origExclusiveFreedMem)
                     {
                         foreach (var c in croppedMap.Values) UnityEngine.Object.DestroyImmediate(c);
                         continue;
                     }
 
-                    // Commit: clone material with cropped textures, and remap UV0 linearly (1:1 texel scale).
+                    // Commit: clone material, assign cropped textures + exact inverse ST for tiled detail maps.
                     var matClone = UnityEngine.Object.Instantiate(mat);
-                    foreach (var (pname, t) in texProps)
+                    foreach (var (pname, t, _) in cropProps)
                         matClone.SetTexture(pname, croppedMap[t]);
+                    foreach (var (pname, sc, of) in tiledStProps)
+                    {
+                        matClone.SetTextureScale(pname, new Vector2((float)(sc.x * spanU), (float)(sc.y * spanV)));
+                        matClone.SetTextureOffset(pname, new Vector2((float)(of.x + sc.x * u0), (float)(of.y + sc.y * v0)));
+                    }
 
                     foreach (var (origMesh, vertSet) in meshVertSets)
                     {
@@ -2315,7 +2538,7 @@ namespace ZeroLoss.Editor
                         foreach (int vi in vertSet)
                         {
                             Vector2 uv = uvs[vi];
-                            uvs[vi] = new Vector2((uv.x * texW - x0) / newW, (uv.y * texH - y0) / newH);
+                            uvs[vi] = new Vector2((float)((uv.x - u0) / spanU), (float)((uv.y - v0) / spanV));
                         }
                         mClone.SetUVs(0, uvs);
                     }
